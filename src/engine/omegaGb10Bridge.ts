@@ -46,6 +46,10 @@ export interface OmegaChatChunk {
 
 let cachedHealth: { ts: number; data: OmegaVq05Status | null } | null = null;
 
+export function resetOmegaVq05Cache(): void {
+  cachedHealth = null;
+}
+
 export async function probeOmegaVq05(signal?: AbortSignal): Promise<OmegaVq05Status | null> {
   const now = Date.now();
   if (cachedHealth && now - cachedHealth.ts < 3000) {
