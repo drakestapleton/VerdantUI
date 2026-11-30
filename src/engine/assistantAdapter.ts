@@ -38,6 +38,7 @@ import type { ObserverStreamBus } from './observerStreamBus';
 import type { PublishedPrismSummary } from './prismStudio';
 import type { UnifiedExpertRegistry } from './unifiedModelBasis';
 import type { LlamaVTensorWorkerClient, PromptFormatMode } from './workerClient';
+import { probeOmegaVq05, streamOmegaVq05Turn } from './omegaGb10Bridge';
 
 export type DetectedChatTemplate =
   | 'chatml'
@@ -1156,6 +1157,79 @@ export function createLlamaVTensorAdapter(
               content: [{ type: 'text' as const, text: `Unable to evaluate \`${dm.toolName}\`: ${msg}` }],
               status: { type: 'complete', reason: 'stop' },
               metadata: { custom: { prismRoute: certificate } },
+            };
+            return;
+          }
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // Path Omega: Live Spark Blackwell GB10 OMZ-VQ05-S64 (0.625 bpw 27B)
+      // When the local Pure-OM-2 GB10 daemon (/api/vq05) is reachable, route
+      // chat turns directly to Spark Blackwell Tensor Cores with zero HF download.
+      // ---------------------------------------------------------------------
+      if (!isToolContinuationStep && latestUserText.trim().length > 0 && !abortSignal.aborted) {
+        const omegaStatus = await probeOmegaVq05(abortSignal);
+        if (omegaStatus) {
+          const priorHistory: Array<{ role: string; content: string }> = [];
+          for (const m of messages.slice(0, -1)) {
+            if (m.role !== 'user' && m.role !== 'assistant') continue;
+            const txt = m.content
+              .filter((p): p is TextMessagePart => p.type === 'text')
+              .map((p) => p.text)
+              .join('\n')
+              .trim();
+            if (txt) priorHistory.push({ role: m.role, content: txt });
+          }
+          let firstTokMs: number | undefined;
+          let finalText = '';
+          let finalToks = 0;
+          let finalTps = 0;
+          let chunks = 0;
+          for await (const chunk of streamOmegaVq05Turn(latestUserText, priorHistory, abortSignal)) {
+            if (firstTokMs === undefined) firstTokMs = Date.now();
+            finalText = chunk.text;
+            finalToks = chunk.tokenCount;
+            finalTps = chunk.tokensPerSecond;
+            chunks += 1;
+            yield {
+              content: [{ type: 'text' as const, text: finalText }],
+              metadata: {
+                custom: { prismRoute: certificate, omegaVq05: chunk.status },
+                timing: {
+                  streamStartTime,
+                  firstTokenTime: firstTokMs,
+                  tokenCount: finalToks,
+                  tokensPerSecond: finalTps,
+                  totalChunks: chunks,
+                  toolCallCount: 0,
+                },
+              },
+            };
+          }
+          if (finalText.length > 0) {
+            const totalStreamTime = Date.now() - streamStartTime;
+            turnSpan?.setAttributes({
+              'verdant.engine': 'omz-vq05-s64',
+              'verdant.total_ms': totalStreamTime,
+              'verdant.tok_per_sec': finalTps,
+            });
+            turnSpan?.end('ok');
+            yield {
+              content: [{ type: 'text' as const, text: finalText }],
+              status: { type: 'complete', reason: 'stop' },
+              metadata: {
+                custom: { prismRoute: certificate, omegaVq05: omegaStatus },
+                timing: {
+                  streamStartTime,
+                  firstTokenTime: firstTokMs ?? Date.now(),
+                  totalStreamTime,
+                  tokenCount: finalToks,
+                  tokensPerSecond: finalTps,
+                  totalChunks: chunks,
+                  toolCallCount: 0,
+                },
+              },
             };
             return;
           }

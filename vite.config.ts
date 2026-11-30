@@ -158,11 +158,33 @@ export default defineConfig(() => {
         'Cross-Origin-Opener-Policy': 'same-origin',
         'Cross-Origin-Embedder-Policy': 'credentialless',
       },
+      proxy: {
+        '/api/omega': {
+          target: 'http://127.0.0.1:3080',
+          changeOrigin: false,
+        },
+        '/api/vq05': {
+          target: 'http://127.0.0.1:18775',
+          changeOrigin: false,
+          rewrite: (p: string) => p.replace(/^\/api\/vq05/, ''),
+        },
+      },
     },
     preview: {
       headers: {
         'Cross-Origin-Opener-Policy': 'same-origin',
         'Cross-Origin-Embedder-Policy': 'credentialless',
+      },
+      proxy: {
+        '/api/omega': {
+          target: 'http://127.0.0.1:3080',
+          changeOrigin: false,
+        },
+        '/api/vq05': {
+          target: 'http://127.0.0.1:18775',
+          changeOrigin: false,
+          rewrite: (p: string) => p.replace(/^\/api\/vq05/, ''),
+        },
       },
     },
   };
