@@ -52,11 +52,11 @@ export function resetOmegaVq05Cache(): void {
 
 export async function probeOmegaVq05(signal?: AbortSignal): Promise<OmegaVq05Status | null> {
   const now = Date.now();
-  if (cachedHealth && now - cachedHealth.ts < 3000) {
+  if (cachedHealth && cachedHealth.data && now - cachedHealth.ts < 60000) {
     return cachedHealth.data;
   }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 1200);
+  const timer = setTimeout(() => ctrl.abort(), 5000);
   const onAbort = () => ctrl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
