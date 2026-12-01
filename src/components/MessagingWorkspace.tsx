@@ -52,6 +52,7 @@ import {
   parseAssistantStreamParts,
   shouldPrefillOpenThink,
 } from '../engine/assistantAdapter';
+import { probeOmegaVq05, streamOmegaVq05Turn } from '../engine/omegaGb10Bridge';
 import { UNIFIED_VERDANT_SYSTEM_PROMPT } from '../engine/cognitiveObserver';
 import {
   extractApprovalDetails,
@@ -457,18 +458,6 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
   };
 
   const runLocalAssistantReply = async (thread: MessagingThread) => {
-    const model = workerClient.getState().model;
-    if (!model) {
-      const consent = workerClient.getState().streamingConsent;
-      await store.publishAssistantMessage(
-        thread.id,
-        consent === 'paused'
-          ? 'On-device replies are currently paused in Offline-only mode. Open Settings → Content Streams to turn on streaming whenever you want replies.'
-          : 'VerdantUI Assistant is still warming up on your device. Please try again in a moment, or check Streams in the top bar.',
-      );
-      return;
-    }
-
     const controller = new AbortController();
     abortRef.current = controller;
     setStreamingThreadId(thread.id);
@@ -477,6 +466,56 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
     try {
       const latestEvents = store.getSnapshot().activeEvents.filter((e) => !e.pending);
       const history = toAssistantThreadMessages(latestEvents);
+
+      // Fast path: route directly to local Pure-Omega 27B daemon (/api/vq05) when available
+      const omegaStatus = await probeOmegaVq05(controller.signal);
+      if (omegaStatus && !controller.signal.aborted) {
+        const lastUser = [...history].reverse().find((m) => m.role === 'user');
+        const latestUserText =
+          lastUser?.content
+            .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+            .map((p) => p.text)
+            .join('\n')
+            .trim() ?? '';
+        if (latestUserText.length > 0) {
+          const priorHistory: Array<{ role: string; content: string }> = [];
+          for (const m of history.slice(0, -1)) {
+            if (m.role !== 'user' && m.role !== 'assistant') continue;
+            const txt = m.content
+              .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+              .map((p) => p.text)
+              .join('\n')
+              .trim();
+            if (txt) priorHistory.push({ role: m.role, content: txt });
+          }
+          let finalOmegaText = '';
+          for await (const chunk of streamOmegaVq05Turn(
+            latestUserText,
+            priorHistory,
+            controller.signal,
+          )) {
+            finalOmegaText = chunk.text;
+            store.setStreamingAssistantDraft(thread.id, finalOmegaText);
+          }
+          if (finalOmegaText.trim().length > 0) {
+            await store.publishAssistantMessage(thread.id, finalOmegaText.trim());
+            return;
+          }
+        }
+      }
+
+      const model = workerClient.getState().model;
+      if (!model) {
+        const consent = workerClient.getState().streamingConsent;
+        await store.publishAssistantMessage(
+          thread.id,
+          consent === 'paused'
+            ? 'On-device replies are currently paused in Offline-only mode. Open Settings → Content Streams to turn on streaming whenever you want replies.'
+            : 'VerdantUI Assistant is still warming up on your device. Please try again in a moment, or check Streams in the top bar.',
+        );
+        return;
+      }
+
       const participantSummary = thread.participants.map((p) => `${p.name} (${p.kind})`).join(', ');
       const systemPrompt = `${UNIFIED_VERDANT_SYSTEM_PROMPT}\nYou are participating as the contact "VerdantUI Assistant" inside a ${thread.topology} messaging thread titled "${thread.title}" with participants: ${participantSummary}. Be concise, helpful, and conversational.`;
       const promptMode = workerClient.getState().promptMode;
