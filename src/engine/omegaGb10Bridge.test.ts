@@ -85,8 +85,46 @@ describe('omegaGb10Bridge', () => {
     for await (const c of streamOmegaVq05Turn('hi', [], new AbortController().signal)) {
       chunks.push(c);
     }
-    assert.equal(chunks.length, 2);
-    assert.equal(chunks[0]?.text, 'Hello');
-    assert.equal(chunks[1]?.text, 'Hello GB10');
+    assert.equal(chunks.length, 3);
+    assert.equal(chunks[0]?.tokenCount, 0);
+    assert.equal(chunks[1]?.text, 'Hello');
+    assert.equal(chunks[2]?.text, 'Hello GB10');
+  });
+
+  it('accepts omz-t2 lossless engines (Grace CPU or GB10 VFIO) without falling back', async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          chat_ready: true,
+          model: 'ternary-bonsai-2.5-27b-t2-lossless',
+          engine: 'omz-t2-grace20',
+          hardware: 'DGX-Spark-Grace-20C-OMZ-T2',
+          layers: 64,
+          tensors_run: 401,
+          active_params: 25598525440,
+          slab_bytes: 7137345536,
+          bpw: 2.125,
+          compression_vs_bf16: '7.5x-lossless',
+          elastic_rows: 16,
+          dispatches: 0,
+          gpu_us: 0,
+          wall_us: 0,
+          lm_head_us: 0,
+          eff_tflops_x100: 0,
+          bf16_eq_gbps: 0,
+          agg16_toks_x10: 0,
+          lm_c0: '0x00000000',
+          lm_c248319: '0x00000000',
+          fault: '0x00000000',
+          nvidia_mods: 0,
+          xid_delta: 0,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch;
+
+    const status = await probeOmegaVq05();
+    assert.ok(status);
+    assert.equal(status.engine, 'omz-t2-grace20');
   });
 });

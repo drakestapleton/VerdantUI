@@ -70,7 +70,9 @@ export async function probeOmegaVq05(signal?: AbortSignal): Promise<OmegaVq05Sta
       return null;
     }
     const data = (await res.json()) as OmegaVq05Status;
-    const valid = Boolean(data && data.ok && data.engine === 'omz-vq05-s64');
+    const valid = Boolean(
+      data && data.ok && typeof data.engine === 'string' && data.engine.startsWith('omz-'),
+    );
     cachedHealth = { ts: now, data: valid ? data : null };
     return valid ? data : null;
   } catch {
@@ -90,8 +92,14 @@ export async function* streamOmegaVq05Turn(
   const health = await probeOmegaVq05(signal);
   if (!health) return;
 
-  // Path 1: Full autoregressive SSE chat decoder on Spark GB10 (/v1/chat/completions)
+  // Path 1: Full autoregressive SSE chat decoder on Spark (/v1/chat/completions)
   if (health.chat_ready) {
+    yield {
+      text: `_Connecting to ${health.model ?? '27B OMZ-T2'} (${health.hardware})…_`,
+      tokenCount: 0,
+      tokensPerSecond: 0,
+      status: health,
+    };
     const res = await fetch('/api/vq05/v1/chat/completions', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
