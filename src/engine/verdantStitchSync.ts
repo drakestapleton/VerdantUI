@@ -53,27 +53,40 @@ import {
 } from './verdantAgentIdentity';
 import {
   HELPER_AUTHORIZATION_SCHEMA,
+  HELPER_CONTACT_GRANT_SCHEMA,
   HELPER_JOIN_REQUEST_SCHEMA,
   HELPER_REVOCATION_SCHEMA,
   createHelperInviteLink,
   createSignedHelperAuthorization,
+  createSignedHelperContactGrant,
   createSignedHelperRevocation,
   loadHelperAuthorizations,
+  loadHelperContactGrants,
   loadHelperRevocations,
   loadPendingHelperInvites,
   loadPendingJoinRequests,
   saveHelperAuthorizations,
+  saveHelperContactGrants,
   saveHelperRevocations,
   savePendingHelperInvites,
   savePendingJoinRequests,
   verifyHelperAuthorization,
+  verifyHelperContactGrant,
   verifyHelperJoinRequest,
   verifyHelperRevocation,
   type PendingHelperInviteRecord,
   type SignedHelperAuthorization,
+  type SignedHelperContactGrant,
   type SignedHelperJoinRequest,
   type SignedHelperRevocation,
 } from './verdantHelperOnboarding';
+import {
+  canHelperBeContactOfHuman,
+  helperContactGrantKey,
+  selectLatestHelperContactGrants,
+  validateHelperSubthread,
+  type HelperSubthreadKind,
+} from './verdantHelperIsolation';
 
 export type StitchThreadCardinality = 'self' | 'dyadic' | 'multi-party';
 export type StitchEventKind = 'message' | 'decision' | 'proposal' | 'approval' | 'frame-update';
@@ -83,6 +96,8 @@ export interface StitchParticipant {
   readonly kind: 'human' | 'agent';
   readonly label?: string;
   readonly githubHandle?: string;
+  /** Owner human Prism ID for `kind === 'agent'` helpers so cross-human contact isolation stays fail-closed. */
+  readonly ownerPrismId?: string;
   /**
    * Where this member publishes (a `k51…` IPNS name). Only a hint for whom to follow: what is read
    * there is still accepted only when signed by that member, so a wrong hint costs one poll.
@@ -97,6 +112,10 @@ export interface StitchThread {
   readonly cardinality: StitchThreadCardinality;
   readonly mlsEpoch: number;
   readonly participants: readonly StitchParticipant[];
+  /** Optional parent thread ID when this thread is a scoped coordination subthread. */
+  readonly parentThreadId?: string;
+  /** Optional subthread kind (`helper2helper` = cross-human M2M helper coordination subthread). */
+  readonly subthreadKind?: HelperSubthreadKind;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -166,6 +185,7 @@ export interface StitchRelayPayload {
   readonly signal?: StitchKernelSignal;
   readonly helperRevocation?: SignedHelperRevocation;
   readonly helperAuthorization?: SignedHelperAuthorization;
+  readonly helperContactGrant?: SignedHelperContactGrant;
   readonly helperJoinRequest?: SignedHelperJoinRequest;
   readonly contactReturnAck?: SignedContactReturnAck;
 }
@@ -213,6 +233,8 @@ export interface StitchSyncSnapshot {
   readonly heldDrafts: readonly StitchHeldDraft[];
   readonly pendingJoinRequests: readonly SignedHelperJoinRequest[];
   readonly helperAuthorizations: readonly SignedHelperAuthorization[];
+  readonly helperContactGrants: readonly SignedHelperContactGrant[];
+  readonly helperOwners: Readonly<Record<string, string>>;
   readonly revokedHelpers: readonly SignedHelperRevocation[];
   readonly contactReturnAcks?: readonly SignedContactReturnAck[];
   readonly refusedCount: number;
@@ -455,7 +477,12 @@ async function signPayload(identity: PrismInstanceIdentity, payload: Uint8Array)
  */
 export function threadRecordRefusal(
   held: { readonly participants: readonly { readonly prismId: string; readonly kind?: string }[] } | undefined,
-  incoming: { readonly id: string; readonly participants: readonly { readonly prismId: string; readonly kind?: string }[] },
+  incoming: {
+    readonly id: string;
+    readonly participants: readonly { readonly prismId: string; readonly kind?: string; readonly ownerPrismId?: string }[];
+    readonly subthreadKind?: HelperSubthreadKind;
+    readonly parentThreadId?: string;
+  },
   envelopeSender: string,
   revokedPrismIds?: ReadonlySet<string>,
 ): string | null {
@@ -466,6 +493,21 @@ export function threadRecordRefusal(
     const revokedMember = incoming.participants.find((p) => revokedPrismIds.has(p.prismId));
     if (revokedMember) {
       return `refused ERR_REVOKED_MEMBER_READMISSION: ${revokedMember.prismId} is revoked and cannot be admitted to ${incoming.id}`;
+    }
+  }
+  if (incoming.subthreadKind === 'helper2helper') {
+    const subCheck = validateHelperSubthread({
+      participants: incoming.participants.map((p) => ({
+        prismId: p.prismId,
+        kind: p.kind === 'agent' ? 'agent' : 'human',
+        ...(p.ownerPrismId ? { ownerPrismId: p.ownerPrismId } : {}),
+      })),
+      subthreadKind: incoming.subthreadKind,
+      parentThreadId: incoming.parentThreadId,
+      revokedPrismIds: revokedPrismIds ?? new Set<string>(),
+    });
+    if (!subCheck.ok) {
+      return `refused ${subCheck.code}: ${subCheck.reason}`;
     }
   }
   const authorizedBy = held ?? incoming;
@@ -530,6 +572,10 @@ export class VerdantStitchSyncClient {
   private helperAuthorizationsMap = new Map<string, SignedHelperAuthorization>(
     loadHelperAuthorizations().map((a) => [a.helperPrismId, a]),
   );
+  private helperOwnersMap = new Map<string, string>();
+  private helperContactGrantsMap = new Map<string, SignedHelperContactGrant>(
+    selectLatestHelperContactGrants(loadHelperContactGrants()).map((g) => [helperContactGrantKey(g), g]),
+  );
   private contactReturnAcksMap = new Map<string, SignedContactReturnAck>();
   private returnAckOutbox = new ContactReturnAckOutbox<SignedContactReturnAck>(() =>
     typeof window !== 'undefined' ? window.localStorage : undefined,
@@ -538,7 +584,19 @@ export class VerdantStitchSyncClient {
   private started = false;
 
   constructor() {
+    for (const rec of loadMintedAgentRecords()) {
+      if (!rec.revokedAt && rec.delegatorPrismId) {
+        this.helperOwnersMap.set(rec.prismId, rec.delegatorPrismId);
+      }
+    }
+    for (const grant of this.helperContactGrantsMap.values()) {
+      if (!this.helperOwnersMap.has(grant.helperPrismId)) {
+        this.helperOwnersMap.set(grant.helperPrismId, grant.ownerPrismId);
+      }
+    }
     for (const authz of this.helperAuthorizationsMap.values()) {
+      this.helperOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
+      this.registerAuthorizedHelperProfile(authz);
       this.registerAuthorizedHelperPeer(authz);
     }
   }
@@ -563,6 +621,8 @@ export class VerdantStitchSyncClient {
     heldDrafts: [],
     pendingJoinRequests: loadPendingJoinRequests(),
     helperAuthorizations: loadHelperAuthorizations(),
+    helperContactGrants: selectLatestHelperContactGrants(loadHelperContactGrants()),
+    helperOwners: {},
     revokedHelpers: loadHelperRevocations(),
     contactReturnAcks: [],
     refusedCount: 0,
@@ -640,6 +700,8 @@ export class VerdantStitchSyncClient {
       threadSpaceMap: threadSpaceObj,
       pendingJoinRequests: Array.from(this.pendingJoinRequestsMap.values()),
       helperAuthorizations: Array.from(this.helperAuthorizationsMap.values()),
+      helperContactGrants: selectLatestHelperContactGrants(Array.from(this.helperContactGrantsMap.values())),
+      helperOwners: Object.fromEntries(this.helperOwnersMap.entries()),
       revokedHelpers: Array.from(this.revokedHelpersMap.values()),
       contactReturnAcks: Array.from(this.contactReturnAcksMap.values()),
     };
@@ -649,6 +711,93 @@ export class VerdantStitchSyncClient {
       } catch {
         // Ignore subscriber error
       }
+    }
+  }
+
+  /** All Prism IDs belonging to the local human owner on this device. */
+  private getLocalHumanIds(): Set<string> {
+    const out = new Set<string>();
+    if (this.identity?.prismId) out.add(this.identity.prismId);
+    if (this.snapshot.localPrismId) out.add(this.snapshot.localPrismId);
+    for (const id of this.bootedRoot?.linked ?? []) {
+      if (id) out.add(id);
+    }
+    for (const id of this.snapshot.linkedPrismIds ?? []) {
+      if (id) out.add(id);
+    }
+    return out;
+  }
+
+  /**
+   * True iff an agent helper may appear in this human's local peer directory (own helper or
+   * explicitly authorized by its owner via a verified non-revoked `SignedHelperContactGrant`).
+   */
+  private canExposeAgentInPeers(helperPrismId: string, ownerOverride?: string | null): boolean {
+    const viewerHumanIds = this.getLocalHumanIds();
+    if (viewerHumanIds.size === 0) return false;
+    const ownerPrismId =
+      ownerOverride ??
+      this.helperOwnersMap.get(helperPrismId) ??
+      this.peerProfilesMap.get(helperPrismId)?.ownerPrismId ??
+      null;
+    return canHelperBeContactOfHuman({
+      helperPrismId,
+      helperOwnerPrismId: ownerPrismId,
+      viewerHumanIds,
+      helperContactGrants: Array.from(this.helperContactGrantsMap.values()),
+      revokedPrismIds: this.getRevokedPrismIds(),
+    }).ok;
+  }
+
+  private syncAgentPeerVisibility(helperPrismId: string): void {
+    const revokedIds = this.getRevokedPrismIds();
+    if (revokedIds.has(helperPrismId) || !this.canExposeAgentInPeers(helperPrismId)) {
+      this.peersMap.delete(helperPrismId);
+      return;
+    }
+    const prof = this.peerProfilesMap.get(helperPrismId);
+    const authz = this.helperAuthorizationsMap.get(helperPrismId);
+    if (prof) {
+      this.peersMap.set(helperPrismId, {
+        prismId: helperPrismId,
+        role: 'agent',
+        label: prof.label || authz?.label || helperPrismId,
+        ...(prof.hpkePublicKey ? { hpkePublicKey: prof.hpkePublicKey } : {}),
+      });
+    } else if (authz) {
+      this.peersMap.set(helperPrismId, {
+        prismId: authz.helperPrismId,
+        role: 'agent',
+        label: authz.label,
+        hpkePublicKey: authz.helperHpkePublicKey,
+      });
+    }
+  }
+
+  /** Prunes any foreign helper authorizations or unowned agent peers once local identity is known. */
+  private pruneForeignHelperState(): void {
+    const myIds = this.getLocalHumanIds();
+    if (myIds.size === 0) return;
+    let authzPruned = false;
+    for (const [helperId, authz] of Array.from(this.helperAuthorizationsMap.entries())) {
+      this.helperOwnersMap.set(helperId, authz.ownerPrismId);
+      if (!myIds.has(authz.ownerPrismId)) {
+        this.helperAuthorizationsMap.delete(helperId);
+        authzPruned = true;
+      } else {
+        this.registerAuthorizedHelperPeer(authz);
+      }
+    }
+    if (authzPruned) {
+      saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
+    }
+    for (const [peerId, peer] of Array.from(this.peersMap.entries())) {
+      if (peer.role === 'agent' && !this.canExposeAgentInPeers(peerId)) {
+        this.peersMap.delete(peerId);
+      }
+    }
+    for (const grant of this.helperContactGrantsMap.values()) {
+      this.syncAgentPeerVisibility(grant.helperPrismId);
     }
   }
 
@@ -742,13 +891,19 @@ export class VerdantStitchSyncClient {
     for (const prof of archived.peerProfiles ?? []) {
       if (prof?.prismId && prof.hpkePublicKey && !this.peerProfilesMap.has(prof.prismId)) {
         this.peerProfilesMap.set(prof.prismId, prof);
+        if (prof.ownerPrismId && !this.helperOwnersMap.has(prof.prismId)) {
+          this.helperOwnersMap.set(prof.prismId, prof.ownerPrismId);
+        }
         void this.retryHeldThreadPayloads();
-        this.peersMap.set(prof.prismId, {
-          prismId: prof.prismId,
-          role: prof.kind ?? 'agent',
-          label: prof.label || prof.prismId,
-          hpkePublicKey: prof.hpkePublicKey,
-        });
+        const role = prof.kind ?? 'agent';
+        if (role === 'human' || this.canExposeAgentInPeers(prof.prismId, prof.ownerPrismId)) {
+          this.peersMap.set(prof.prismId, {
+            prismId: prof.prismId,
+            role,
+            label: prof.label || prof.prismId,
+            hpkePublicKey: prof.hpkePublicKey,
+          });
+        }
         changed = true;
       }
     }
@@ -783,6 +938,7 @@ export class VerdantStitchSyncClient {
       this.bootedRoot = booted;
       this.identity = booted.instanceIdentity;
       await this.restoreEncryptedArchive();
+      this.pruneForeignHelperState();
       if (
         this.snapshot.localPrismId !== booted.prismId ||
         this.snapshot.linkedPrismIds.length !== booted.linked.length ||
@@ -1573,7 +1729,8 @@ export class VerdantStitchSyncClient {
       payload.type === 'verdant/thread-updated/1';
     const isHelperControl =
       payload.type === HELPER_AUTHORIZATION_SCHEMA ||
-      payload.type === HELPER_REVOCATION_SCHEMA;
+      payload.type === HELPER_REVOCATION_SCHEMA ||
+      payload.type === HELPER_CONTACT_GRANT_SCHEMA;
     if (isThreadTraffic || isHelperControl) {
       if (!this.ipnsMailbox) {
         this.ipnsMailbox = new VerdantIpnsMailboxClient({
@@ -1589,7 +1746,9 @@ export class VerdantStitchSyncClient {
             ? payload.helperAuthorization?.helperPrismId
             : payload.type === HELPER_REVOCATION_SCHEMA
               ? payload.helperRevocation?.targetPrismId
-              : payload.thread?.id) ?? 'verdant-public';
+              : payload.type === HELPER_CONTACT_GRANT_SCHEMA
+                ? (payload.helperContactGrant?.recipientPrismId ?? payload.helperContactGrant?.helperPrismId)
+                : payload.thread?.id) ?? 'verdant-public';
       const envelopeKind = isHelperControl ? 'catalog-pin' : wirePayloadKind;
       tasks.push(
         this.ipnsMailbox
@@ -1838,6 +1997,16 @@ export class VerdantStitchSyncClient {
       saveHelperRevocations(Array.from(this.revokedHelpersMap.values()));
       this.helperAuthorizationsMap.delete(rev.targetPrismId);
       saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
+      let contactGrantsChanged = false;
+      for (const [k, g] of Array.from(this.helperContactGrantsMap.entries())) {
+        if (g.helperPrismId === rev.targetPrismId) {
+          this.helperContactGrantsMap.delete(k);
+          contactGrantsChanged = true;
+        }
+      }
+      if (contactGrantsChanged) {
+        saveHelperContactGrants(Array.from(this.helperContactGrantsMap.values()));
+      }
       this.peerProfilesMap.delete(rev.targetPrismId);
       this.peersMap.delete(rev.targetPrismId);
       forgetMailbox(rev.targetPrismId);
@@ -1885,10 +2054,46 @@ export class VerdantStitchSyncClient {
         this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: verdict.reason });
         return { accepted: false, reason: verdict.reason };
       }
-      this.helperAuthorizationsMap.set(authz.helperPrismId, authz);
-      saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
-      rememberMailbox(authz.helperPrismId, authz.helperIpnsMailbox);
-      this.registerAuthorizedHelperPeer(authz);
+      // Always record verified helper ownership & HPKE profile (required for shared-thread sealing),
+      // but ONLY admit into local owned helperAuthorizationsMap / peersMap if owned by THIS human!
+      this.helperOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
+      this.registerAuthorizedHelperProfile(authz);
+      const myIds = this.getLocalHumanIds();
+      if (myIds.has(authz.ownerPrismId)) {
+        this.helperAuthorizationsMap.set(authz.helperPrismId, authz);
+        saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
+        rememberMailbox(authz.helperPrismId, authz.helperIpnsMailbox);
+        this.registerAuthorizedHelperPeer(authz);
+      } else {
+        this.syncAgentPeerVisibility(authz.helperPrismId);
+      }
+      this.emit();
+      return { accepted: true };
+    }
+
+    if (payload.type === HELPER_CONTACT_GRANT_SCHEMA && payload.helperContactGrant?.grantId) {
+      const grant = payload.helperContactGrant;
+      const knownOwner = this.helperOwnersMap.get(grant.helperPrismId);
+      const verdict = await verifyHelperContactGrant({
+        grant,
+        expectedOwnerPrismId: knownOwner,
+        revokedPrismIds: revokedIds,
+        allowRevokedRecord: Boolean(grant.revokedAt),
+      });
+      if (!verdict.ok) {
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: verdict.reason });
+        return { accepted: false, reason: verdict.reason };
+      }
+      if (!knownOwner) {
+        this.helperOwnersMap.set(grant.helperPrismId, grant.ownerPrismId);
+      }
+      const merged = selectLatestHelperContactGrants([
+        ...Array.from(this.helperContactGrantsMap.values()),
+        grant,
+      ]);
+      this.helperContactGrantsMap = new Map(merged.map((g) => [helperContactGrantKey(g), g]));
+      saveHelperContactGrants(merged);
+      this.syncAgentPeerVisibility(grant.helperPrismId);
       this.emit();
       return { accepted: true };
     }
@@ -1932,14 +2137,22 @@ export class VerdantStitchSyncClient {
         if (typeof prof.ipnsMailbox === 'string') rememberMailbox(prof.prismId, prof.ipnsMailbox);
         void this.retryHeldThreadPayloads();
       }
-      const myIds = new Set(this.bootedRoot?.linked ?? (this.identity ? [this.identity.prismId] : []));
+      if (prof.ownerPrismId?.startsWith('prism:') && !this.helperOwnersMap.has(prof.prismId)) {
+        this.helperOwnersMap.set(prof.prismId, prof.ownerPrismId);
+      }
+      const myIds = this.getLocalHumanIds();
+      const role = prof.kind ?? 'agent';
       if (!myIds.has(prof.prismId)) {
-        this.peersMap.set(prof.prismId, {
-          prismId: prof.prismId,
-          role: prof.kind ?? 'agent',
-          label: prof.label || prof.prismId,
-          ...(prof.hpkePublicKey ? { hpkePublicKey: prof.hpkePublicKey } : {}),
-        });
+        if (role === 'human' || this.canExposeAgentInPeers(prof.prismId, prof.ownerPrismId)) {
+          this.peersMap.set(prof.prismId, {
+            prismId: prof.prismId,
+            role,
+            label: prof.label || prof.prismId,
+            ...(prof.hpkePublicKey ? { hpkePublicKey: prof.hpkePublicKey } : {}),
+          });
+        } else {
+          this.peersMap.delete(prof.prismId);
+        }
       }
       this.emit();
       return { accepted: true };
@@ -1959,11 +2172,13 @@ export class VerdantStitchSyncClient {
       if (dev.role === 'human' && payload.handle) {
         this.registerHumanHandleAlias(payload.handle, dev.prismId);
       }
-      this.peersMap.set(dev.prismId, {
-        prismId: dev.prismId,
-        role: dev.role,
-        label: dev.label,
-      });
+      if (dev.role !== 'agent' || this.canExposeAgentInPeers(dev.prismId)) {
+        this.peersMap.set(dev.prismId, {
+          prismId: dev.prismId,
+          role: dev.role,
+          label: dev.label,
+        });
+      }
       this.emit();
       return { accepted: true };
     }
@@ -2003,6 +2218,24 @@ export class VerdantStitchSyncClient {
         const reason = `refused ERR_REVOKED_MEMBER_READMISSION: ${revokedInRoster.prismId} is revoked and cannot be admitted to ${payload.thread.id}`;
         this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
         return { accepted: false, reason };
+      }
+      if (payload.thread.subthreadKind === 'helper2helper') {
+        const subCheck = validateHelperSubthread({
+          participants: payload.thread.participants,
+          subthreadKind: payload.thread.subthreadKind,
+          parentThreadId: payload.thread.parentThreadId,
+          revokedPrismIds: revokedIds,
+        });
+        if (!subCheck.ok) {
+          const reason = `refused ${subCheck.code}: ${subCheck.reason}`;
+          this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+          return { accepted: false, reason };
+        }
+      }
+      for (const p of payload.thread.participants) {
+        if (p.kind === 'agent' && p.ownerPrismId?.startsWith('prism:') && !this.helperOwnersMap.has(p.prismId)) {
+          this.helperOwnersMap.set(p.prismId, p.ownerPrismId);
+        }
       }
       const existing = this.threadsMap.get(payload.thread.id);
       if (
@@ -2071,7 +2304,18 @@ export class VerdantStitchSyncClient {
   async createThread(params: {
     readonly title: string;
     readonly participants: readonly StitchParticipant[];
+    readonly parentThreadId?: string;
+    readonly subthreadKind?: HelperSubthreadKind;
   }): Promise<{ readonly ok: boolean; readonly thread?: StitchThread; readonly error?: string }> {
+    const subCheck = validateHelperSubthread({
+      participants: params.participants,
+      subthreadKind: params.subthreadKind,
+      parentThreadId: params.parentThreadId,
+      revokedPrismIds: this.getRevokedPrismIds(),
+    });
+    if (!subCheck.ok) {
+      return { ok: false, error: `refused ${subCheck.code}: ${subCheck.reason}` };
+    }
     const cfg = this.snapshot.config;
     const id = await this.ensureIdentity(cfg?.handle || '');
     const now = new Date().toISOString();
@@ -2082,7 +2326,13 @@ export class VerdantStitchSyncClient {
           ? 'dyadic'
           : 'multi-party';
     const digest = blake3Digest(
-      canonicalJson({ title: params.title, participants: params.participants, now }),
+      canonicalJson({
+        title: params.title,
+        participants: params.participants,
+        ...(params.parentThreadId ? { parentThreadId: params.parentThreadId } : {}),
+        ...(params.subthreadKind ? { subthreadKind: params.subthreadKind } : {}),
+        now,
+      }),
     );
     const thread: StitchThread = {
       schema: 'verdant/universal-thread/1',
@@ -2091,6 +2341,8 @@ export class VerdantStitchSyncClient {
       cardinality,
       mlsEpoch: 1,
       participants: this.withMailboxHints(params.participants),
+      ...(params.parentThreadId ? { parentThreadId: params.parentThreadId } : {}),
+      ...(params.subthreadKind ? { subthreadKind: params.subthreadKind } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -2291,16 +2543,10 @@ export class VerdantStitchSyncClient {
     return { ok: true, authorization };
   }
 
-  private registerAuthorizedHelperPeer(authz: SignedHelperAuthorization): void {
+  private registerAuthorizedHelperProfile(authz: SignedHelperAuthorization): void {
     if (this.revokedHelpersMap.has(authz.helperPrismId)) return;
     const rec = loadMintedAgentRecords().find((a) => a.prismId === authz.helperPrismId);
     if (rec?.revokedAt) return;
-    this.peersMap.set(authz.helperPrismId, {
-      prismId: authz.helperPrismId,
-      role: 'agent',
-      label: authz.label,
-      hpkePublicKey: authz.helperHpkePublicKey,
-    });
     if (!this.peerProfilesMap.has(authz.helperPrismId)) {
       this.peerProfilesMap.set(authz.helperPrismId, {
         schema: SUBSTRATE_PROFILE_SCHEMA,
@@ -2308,6 +2554,7 @@ export class VerdantStitchSyncClient {
         peerId: authz.helperPrismId,
         label: authz.label,
         kind: 'agent',
+        ownerPrismId: authz.ownerPrismId,
         substrates: ['ipns-v2'],
         transports: ['https-443'],
         inboundReach: 'direct',
@@ -2321,6 +2568,119 @@ export class VerdantStitchSyncClient {
     if (thumb && !this.pinnedKeys.has(authz.helperPrismId)) {
       this.pinnedKeys.set(authz.helperPrismId, thumb);
     }
+  }
+
+  private registerAuthorizedHelperPeer(authz: SignedHelperAuthorization): void {
+    if (this.revokedHelpersMap.has(authz.helperPrismId)) return;
+    const rec = loadMintedAgentRecords().find((a) => a.prismId === authz.helperPrismId);
+    if (rec?.revokedAt) return;
+    this.helperOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
+    this.registerAuthorizedHelperProfile(authz);
+    const myIds = this.getLocalHumanIds();
+    if (myIds.size > 0 && !myIds.has(authz.ownerPrismId)) return;
+    this.peersMap.set(authz.helperPrismId, {
+      prismId: authz.helperPrismId,
+      role: 'agent',
+      label: authz.label,
+      hpkePublicKey: authz.helperHpkePublicKey,
+    });
+  }
+
+  /**
+   * Owner action: explicitly authorizes another human (`recipientPrismId`) to add one of this
+   * owner's helpers (`helperPrismId`) as a contact or communicate with it in that human's context.
+   */
+  async grantHelperContactToHuman(params: {
+    readonly helperPrismId: string;
+    readonly recipientPrismId: string;
+    readonly expiresAt?: string;
+  }): Promise<{ readonly ok: boolean; readonly grant?: SignedHelperContactGrant; readonly error?: string }> {
+    const cfg = this.snapshot.config;
+    const ownerIdentity = await this.ensureIdentity(cfg?.handle || '');
+    const myIds = this.getLocalHumanIds();
+    myIds.add(ownerIdentity.prismId);
+    const revokedIds = this.getRevokedPrismIds();
+    if (revokedIds.has(params.helperPrismId)) {
+      return { ok: false, error: `ERR_HELPER_REVOKED: ${params.helperPrismId} is revoked.` };
+    }
+    const ownerOfHelper =
+      this.helperAuthorizationsMap.get(params.helperPrismId)?.ownerPrismId ??
+      loadMintedAgentRecords().find((r) => r.prismId === params.helperPrismId && !r.revokedAt)?.delegatorPrismId ??
+      this.helperOwnersMap.get(params.helperPrismId);
+    if (!ownerOfHelper || !myIds.has(ownerOfHelper)) {
+      return {
+        ok: false,
+        error: `ERR_NOT_HELPER_OWNER: only the owner of ${params.helperPrismId} can authorize cross-human contact.`,
+      };
+    }
+    const grant = await createSignedHelperContactGrant({
+      ownerIdentity,
+      helperPrismId: params.helperPrismId,
+      recipientPrismId: params.recipientPrismId,
+      expiresAt: params.expiresAt,
+      revokedPrismIds: revokedIds,
+    });
+    const merged = selectLatestHelperContactGrants([
+      ...Array.from(this.helperContactGrantsMap.values()),
+      grant,
+    ]);
+    this.helperContactGrantsMap = new Map(merged.map((g) => [helperContactGrantKey(g), g]));
+    saveHelperContactGrants(merged);
+    this.emit();
+    const pub = await this.publishToTransports(cfg, ownerIdentity, {
+      type: HELPER_CONTACT_GRANT_SCHEMA,
+      helperContactGrant: grant,
+    });
+    if (!pub.ok) {
+      return { ok: true, grant, error: pub.error };
+    }
+    return { ok: true, grant };
+  }
+
+  /**
+   * Owner action: signs & publishes a revoked `SignedHelperContactGrant` ending cross-human
+   * contact visibility for `(helperPrismId, recipientPrismId)`.
+   */
+  async revokeHelperContactGrant(params: {
+    readonly helperPrismId: string;
+    readonly recipientPrismId: string;
+  }): Promise<{ readonly ok: boolean; readonly grant?: SignedHelperContactGrant; readonly error?: string }> {
+    const cfg = this.snapshot.config;
+    const ownerIdentity = await this.ensureIdentity(cfg?.handle || '');
+    const myIds = this.getLocalHumanIds();
+    myIds.add(ownerIdentity.prismId);
+    const ownerOfHelper =
+      this.helperAuthorizationsMap.get(params.helperPrismId)?.ownerPrismId ??
+      loadMintedAgentRecords().find((r) => r.prismId === params.helperPrismId)?.delegatorPrismId ??
+      this.helperOwnersMap.get(params.helperPrismId);
+    if (!ownerOfHelper || !myIds.has(ownerOfHelper)) {
+      return {
+        ok: false,
+        error: `ERR_NOT_HELPER_OWNER: only the owner of ${params.helperPrismId} can revoke cross-human contact.`,
+      };
+    }
+    const grant = await createSignedHelperContactGrant({
+      ownerIdentity,
+      helperPrismId: params.helperPrismId,
+      recipientPrismId: params.recipientPrismId,
+      revokedAt: new Date().toISOString(),
+    });
+    const merged = selectLatestHelperContactGrants([
+      ...Array.from(this.helperContactGrantsMap.values()),
+      grant,
+    ]);
+    this.helperContactGrantsMap = new Map(merged.map((g) => [helperContactGrantKey(g), g]));
+    saveHelperContactGrants(merged);
+    this.syncAgentPeerVisibility(params.helperPrismId);
+    this.emit();
+    const pub = await this.publishToTransports(cfg, ownerIdentity, {
+      type: HELPER_CONTACT_GRANT_SCHEMA,
+      helperContactGrant: grant,
+    });
+    if (!pub.ok) {
+      return { ok: true, grant, error: pub.error };
+    }
+    return { ok: true, grant };
   }
 
   private publishedHelperGrants(): Set<string> {
@@ -2451,6 +2811,16 @@ export class VerdantStitchSyncClient {
     saveHelperRevocations(Array.from(this.revokedHelpersMap.values()));
     this.helperAuthorizationsMap.delete(revocation.targetPrismId);
     saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
+    let contactGrantsPruned = false;
+    for (const [k, g] of Array.from(this.helperContactGrantsMap.entries())) {
+      if (g.helperPrismId === revocation.targetPrismId) {
+        this.helperContactGrantsMap.delete(k);
+        contactGrantsPruned = true;
+      }
+    }
+    if (contactGrantsPruned) {
+      saveHelperContactGrants(Array.from(this.helperContactGrantsMap.values()));
+    }
     this.peerProfilesMap.delete(revocation.targetPrismId);
     this.peersMap.delete(revocation.targetPrismId);
     forgetMailbox(revocation.targetPrismId);

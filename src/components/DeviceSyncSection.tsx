@@ -52,11 +52,12 @@ import {
   type VerdantGatewayEntry,
 } from '../engine/verdantGatewayRegistry';
 import { getVerdantHostingPeer } from '../engine/verdantHostingPeer';
-import { getVerdantMessagingStore } from '../engine/verdantMessagingStore';
+import { getVerdantMessagingStore, type MessagingContact } from '../engine/verdantMessagingStore';
 import { getVerdantStitchSyncClient } from '../engine/verdantStitchSync';
 import type {
   PendingHelperInviteRecord,
   SignedHelperAuthorization,
+  SignedHelperContactGrant,
   SignedHelperJoinRequest,
 } from '../engine/verdantHelperOnboarding';
 import {
@@ -122,6 +123,15 @@ export const DeviceSyncSection: React.FC = () => {
   const [authorizedHelpers, setAuthorizedHelpers] = useState<readonly SignedHelperAuthorization[]>(() =>
     getVerdantStitchSyncClient().getSnapshot().helperAuthorizations,
   );
+  const [helperContactGrants, setHelperContactGrants] = useState<readonly SignedHelperContactGrant[]>(() =>
+    getVerdantStitchSyncClient().getSnapshot().helperContactGrants,
+  );
+  const [humanContacts, setHumanContacts] = useState<readonly MessagingContact[]>(() =>
+    getVerdantMessagingStore()
+      .getSnapshot()
+      .contacts.filter((c) => c.kind === 'human' && c.verified !== false),
+  );
+  const [grantRecipientByHelper, setGrantRecipientByHelper] = useState<Record<string, string>>({});
   const [creatingInviteLink, setCreatingInviteLink] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState<'identity' | 'mailbox' | 'invite-url' | 'invite-cmd' | null>(null);
   const [mintingAgent, setMintingAgent] = useState(false);
@@ -161,6 +171,16 @@ export const DeviceSyncSection: React.FC = () => {
       setPublicAnchorCount(s.ipnsPeerMailboxes.length);
       setPendingJoins(s.pendingJoinRequests);
       setAuthorizedHelpers(s.helperAuthorizations);
+      setHelperContactGrants(s.helperContactGrants);
+    });
+    const messaging = getVerdantMessagingStore();
+    const unsubMessaging = messaging.subscribe(() => {
+      if (!active) return;
+      setHumanContacts(
+        messaging
+          .getSnapshot()
+          .contacts.filter((c) => c.kind === 'human' && c.verified !== false),
+      );
     });
 
     const checkOffline = async () => {
@@ -189,6 +209,7 @@ export const DeviceSyncSection: React.FC = () => {
       active = false;
       unsub();
       unsubStitch();
+      unsubMessaging();
     };
   }, []);
 
@@ -453,6 +474,37 @@ export const DeviceSyncSection: React.FC = () => {
   const handleRejectHelperJoin = (requestId: string) => {
     getVerdantStitchSyncClient().rejectHelperJoinRequest(requestId);
     setStatusMessage('Rejected helper join request and invalidated its invite link.');
+  };
+
+  const handleGrantHelperContact = async (helperPrismId: string) => {
+    const recipientPrismId = grantRecipientByHelper[helperPrismId];
+    if (!recipientPrismId) return;
+    const res = await getVerdantStitchSyncClient().grantHelperContactToHuman({
+      helperPrismId,
+      recipientPrismId,
+    });
+    if (!res.ok) {
+      setStatusMessage(res.error ?? 'Could not authorize this person to add your helper.');
+      return;
+    }
+    const targetName =
+      humanContacts.find((c) => c.prismId === recipientPrismId)?.name ?? recipientPrismId;
+    setGrantRecipientByHelper((prev) => ({ ...prev, [helperPrismId]: '' }));
+    setStatusMessage(`Allowed ${targetName} to add this helper as a contact.`);
+  };
+
+  const handleRevokeHelperContact = async (helperPrismId: string, recipientPrismId: string) => {
+    const res = await getVerdantStitchSyncClient().revokeHelperContactGrant({
+      helperPrismId,
+      recipientPrismId,
+    });
+    if (!res.ok) {
+      setStatusMessage(res.error ?? 'Could not revoke helper contact access.');
+      return;
+    }
+    const targetName =
+      humanContacts.find((c) => c.prismId === recipientPrismId)?.name ?? recipientPrismId;
+    setStatusMessage(`Revoked helper contact access for ${targetName}.`);
   };
 
   const handleRevokeAgent = async (prismId: string, ipnsMailbox?: string) => {
@@ -1008,37 +1060,115 @@ export const DeviceSyncSection: React.FC = () => {
           )}
 
           {authorizedHelpers.length > 0 && (
-            <ul className="space-y-1" data-testid="authorized-helpers-list">
-              {authorizedHelpers.map((helper) => (
-                <li
-                  key={helper.helperPrismId}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/40 px-2.5 py-1.5 text-[11px] dark:border-emerald-900/50 dark:bg-emerald-950/20"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-medium text-slate-900 dark:text-slate-100">
-                        {helper.label}
-                      </span>
-                      <span className="truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                        {helper.helperPrismId}
-                      </span>
-                      <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[9px] font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                        Authorized
-                      </span>
-                    </div>
-                    <div className="truncate font-mono text-[10px] text-slate-500">
-                      {helper.scopes.join(', ')} · {helper.helperIpnsMailbox}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleRevokeAgent(helper.helperPrismId, helper.helperIpnsMailbox)}
-                    className="rounded border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900/60 dark:text-rose-300"
+            <ul className="space-y-1.5" data-testid="authorized-helpers-list">
+              {authorizedHelpers.map((helper) => {
+                const activeGrants = helperContactGrants.filter(
+                  (g) => g.helperPrismId === helper.helperPrismId && !g.revokedAt,
+                );
+                const grantedRecipientIds = new Set(activeGrants.map((g) => g.recipientPrismId));
+                const grantableHumans = humanContacts.filter(
+                  (c) => !grantedRecipientIds.has(c.prismId),
+                );
+                const selectedRecipient = grantRecipientByHelper[helper.helperPrismId] ?? '';
+                return (
+                  <li
+                    key={helper.helperPrismId}
+                    className="space-y-1.5 rounded-lg border border-emerald-200/80 bg-emerald-50/40 px-2.5 py-2 text-[11px] dark:border-emerald-900/50 dark:bg-emerald-950/20"
                   >
-                    Revoke
-                  </button>
-                </li>
-              ))}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-medium text-slate-900 dark:text-slate-100">
+                            {helper.label}
+                          </span>
+                          <span className="truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                            {helper.helperPrismId}
+                          </span>
+                          <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[9px] font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                            Authorized
+                          </span>
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-slate-500">
+                          {helper.scopes.join(', ')} · {helper.helperIpnsMailbox}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeAgent(helper.helperPrismId, helper.helperIpnsMailbox)}
+                        className="rounded border border-rose-200 px-2 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900/60 dark:text-rose-300"
+                      >
+                        Revoke
+                      </button>
+                    </div>
+
+                    <div className="space-y-1 border-t border-emerald-200/60 pt-1.5 dark:border-emerald-900/40">
+                      <div className="text-[10px] text-slate-600 dark:text-slate-300">
+                        Only people you authorize can add this helper as a contact:
+                      </div>
+                      {activeGrants.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {activeGrants.map((grant) => {
+                            const recipientName =
+                              humanContacts.find((c) => c.prismId === grant.recipientPrismId)?.name ??
+                              grant.recipientPrismId;
+                            return (
+                              <span
+                                key={grant.grantId}
+                                data-testid={`helper-contact-grant-${helper.helperPrismId}-${grant.recipientPrismId}`}
+                                className="inline-flex items-center gap-1 rounded-full border border-emerald-300/80 bg-white px-2 py-0.5 text-[10px] text-slate-700 dark:border-emerald-800 dark:bg-[#0F141C] dark:text-slate-200"
+                              >
+                                <span>{recipientName}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleRevokeHelperContact(
+                                      helper.helperPrismId,
+                                      grant.recipientPrismId,
+                                    )
+                                  }
+                                  className="text-rose-600 hover:text-rose-800 dark:text-rose-400"
+                                >
+                                  Remove
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {grantableHumans.length > 0 && (
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            aria-label={`Choose a person who can add ${helper.label} as a contact`}
+                            value={selectedRecipient}
+                            onChange={(e) =>
+                              setGrantRecipientByHelper((prev) => ({
+                                ...prev,
+                                [helper.helperPrismId]: e.target.value,
+                              }))
+                            }
+                            className="min-w-0 flex-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-[#0F141C] dark:text-slate-200"
+                          >
+                            <option value="">Allow a person to add as contact…</option>
+                            {grantableHumans.map((person) => (
+                              <option key={person.prismId} value={person.prismId}>
+                                {person.name}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={!selectedRecipient}
+                            onClick={() => void handleGrantHelperContact(helper.helperPrismId)}
+                            className="rounded border border-emerald-300 bg-white px-2 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-40 dark:border-emerald-800 dark:bg-[#0F141C] dark:text-emerald-300"
+                          >
+                            Allow contact
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
 

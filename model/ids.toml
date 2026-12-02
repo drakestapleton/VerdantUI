@@ -61,6 +61,31 @@ failure = "refused: offline mode denies network"
 negative = "VUI-GRANT-OFFLINE-01"
 
 [[id]]
+id = "VUI-HELPER-CONTACT-01"
+level = "build"
+suite = "grants"
+statement = "Own helpers, owner-authorized cross-human helper contacts, own-human channels, and helper2helper coordination subthreads are admitted unless revoked (revocation always dominates)"
+theorems = ["VerdantUI.Grants.own_helper_contact_admitted", "VerdantUI.Grants.owner_authorized_helper_contact_admitted", "VerdantUI.Grants.helper2helper_subthread_admitted", "VerdantUI.Grants.own_human_context_admitted", "VerdantUI.Grants.revocation_dominates_helper_contact", "VerdantUI.Grants.revocation_dominates_helper_channel"]
+
+[[id]]
+id = "VUI-HELPER-CONTACT-REFUSE-01"
+level = "build"
+suite = "grants"
+statement = "Another human's helper is explicitly refused as a human contact unless its owner authorizes that contact"
+theorems = ["VerdantUI.Grants.foreign_helper_denied_without_owner_auth"]
+failure = "refused: helper contact requires owner authorization"
+negative = "VUI-HELPER-CONTACT-REFUSE-01"
+
+[[id]]
+id = "VUI-HELPER-CONTEXT-REFUSE-01"
+level = "build"
+suite = "grants"
+statement = "A helper is explicitly refused from communicating directly in a foreign human's context unless its owner authorizes cross-human contact"
+theorems = ["VerdantUI.Grants.helper_denied_foreign_human_context"]
+failure = "refused: helper restricted to own human context"
+negative = "VUI-HELPER-CONTEXT-REFUSE-01"
+
+[[id]]
 id = "VUI-COMPARTMENT-01"
 level = "build"
 suite = "compartment"

@@ -143,6 +143,7 @@ export interface StudioAdapterHost {
   readonly fetchImpl: typeof fetch;
   getIdentity(): Promise<PrismInstanceIdentity>;
   getLocalIpnsName(): Promise<string | null>;
+  getOwnerPrismId?(): Promise<string | null> | string | null;
   publishProfileToIpns?(profile: Record<string, unknown>, opts?: { readonly unlinkPrev?: boolean }): Promise<void>;
   isAuthorizedPeerKey?(peer: string, signedBy: string): Promise<boolean>;
   getThreadEvents(threadId: string): readonly Record<string, unknown>[] | null;
@@ -337,21 +338,25 @@ export class VerdantMcpStudioAdapter {
       vapid: { sk: keys.vapidSk, pk: keys.vapidPk },
       subject: `https://verdant.local/peers/${encodeURIComponent(id.prismId)}`,
       fetch: this.host.fetchImpl,
-      profile: async () => ({
-        schema: 'verdant/substrate-profile/1',
-        prismId: id.prismId,
-        peerId: id.serviceInstanceId,
-        label: this.agentLabel(),
-        kind: 'agent',
-        substrates: ['web-push', 'ipns-v2'],
-        transports: ['https-443'],
-        inboundReach: 'push',
-        hpkePublicKey: pushEngine.b64u(keys.hpkePk),
-        vapidPublicKey: pushEngine.b64u(keys.vapidPk),
-        ...(ipnsMailbox ? { ipnsMailbox } : {}),
-        publicKeyJwk: id.publicKeyJwk,
-        updatedAt: new Date().toISOString(),
-      }),
+      profile: async () => {
+        const ownerPrismId = this.host.getOwnerPrismId ? await this.host.getOwnerPrismId() : null;
+        return {
+          schema: 'verdant/substrate-profile/1',
+          prismId: id.prismId,
+          peerId: id.serviceInstanceId,
+          label: this.agentLabel(),
+          kind: 'agent',
+          ...(ownerPrismId ? { ownerPrismId } : {}),
+          substrates: ['web-push', 'ipns-v2'],
+          transports: ['https-443'],
+          inboundReach: 'push',
+          hpkePublicKey: pushEngine.b64u(keys.hpkePk),
+          vapidPublicKey: pushEngine.b64u(keys.vapidPk),
+          ...(ipnsMailbox ? { ipnsMailbox } : {}),
+          publicKeyJwk: id.publicKeyJwk,
+          updatedAt: new Date().toISOString(),
+        };
+      },
       publishProfile: async (p: Record<string, unknown>) => {
         if (this.host.publishProfileToIpns) {
           await this.host.publishProfileToIpns(p);

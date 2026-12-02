@@ -26,6 +26,7 @@
 
 import { blake3Digest, canonicalJson } from './studioGeneratorCatalog';
 import type { PrismInstanceIdentity } from './stitchKernelCustody';
+import { prismIdMatchesP256KeySync } from './verdantAccessControl';
 import type { AgentGrantScope } from './verdantAgentIdentity';
 import {
   createEd25519IpnsKeypair,
@@ -36,6 +37,7 @@ export const HELPER_INVITE_SCHEMA = 'verdant/helper-invite/1' as const;
 export const HELPER_JOIN_REQUEST_SCHEMA = 'verdant/helper-join-request/1' as const;
 export const HELPER_AUTHORIZATION_SCHEMA = 'verdant/helper-authorization/1' as const;
 export const HELPER_REVOCATION_SCHEMA = 'verdant/helper-revocation/1' as const;
+export const HELPER_CONTACT_GRANT_SCHEMA = 'verdant/helper-contact-grant/1' as const;
 
 export interface SignedHelperInviteCard {
   readonly schema: typeof HELPER_INVITE_SCHEMA;
@@ -113,6 +115,26 @@ export interface SignedHelperRevocation {
   readonly signatureHex: string;
 }
 
+/**
+ * Owner-signed authorization permitting a specific foreign human (`recipientPrismId`) to add
+ * one of the owner's helpers (`helperPrismId`) as a contact or communicate with it in that
+ * human's context. Uses `recipientPrismId` (never `granteePrismId` beside `grantId`) so JCS
+ * key sorting stays `ERR_KEY_ORDER`-clean inside `verdant/envelope/2`.
+ */
+export interface SignedHelperContactGrant {
+  readonly schema: typeof HELPER_CONTACT_GRANT_SCHEMA;
+  readonly grantId: string;
+  readonly ownerPrismId: string;
+  readonly ownerPublicKeyJwk: JsonWebKey;
+  readonly helperPrismId: string;
+  readonly recipientPrismId: string;
+  readonly issuedAt: string;
+  readonly expiresAt?: string;
+  readonly revokedAt?: string;
+  readonly digest: string;
+  readonly signatureHex: string;
+}
+
 export interface PendingHelperInviteRecord {
   readonly inviteId: string;
   readonly label: string;
@@ -137,6 +159,7 @@ const INVITES_STORAGE_KEY = 'verdant-ui:helper-invites:v1';
 const AUTHZ_STORAGE_KEY = 'verdant-ui:helper-authorizations:v1';
 const REVOCATIONS_STORAGE_KEY = 'verdant-ui:helper-revocations:v1';
 const JOIN_REQUESTS_STORAGE_KEY = 'verdant-ui:helper-join-requests:v1';
+const CONTACT_GRANTS_STORAGE_KEY = 'verdant-ui:helper-contact-grants:v1';
 
 const te = new TextEncoder();
 
@@ -593,6 +616,136 @@ export async function verifyHelperRevocation(params: {
   return { ok: true };
 }
 
+/**
+ * Owner-signed contact authorization: explicitly permits `recipientPrismId` (another human) to
+ * admit `helperPrismId` into their Address Book or human-context thread. Passing `revokedAt`
+ * signs a revocation of that cross-human contact grant.
+ */
+export async function createSignedHelperContactGrant(params: {
+  readonly ownerIdentity: PrismInstanceIdentity;
+  readonly helperPrismId: string;
+  readonly recipientPrismId: string;
+  readonly expiresAt?: string;
+  readonly revokedAt?: string;
+  readonly revokedPrismIds?: ReadonlySet<string>;
+  readonly grantId?: string;
+}): Promise<SignedHelperContactGrant> {
+  if (!params.ownerIdentity.privateKeyJwk) {
+    throw new Error('Owner signing key unavailable');
+  }
+  const helperPrismId = params.helperPrismId.trim();
+  const recipientPrismId = params.recipientPrismId.trim();
+  if (!helperPrismId.startsWith('prism:') || !recipientPrismId.startsWith('prism:')) {
+    throw new Error('ERR_INVALID_CONTACT_GRANT_PARTICIPANTS: helperPrismId and recipientPrismId must be valid prism: IDs');
+  }
+  if (helperPrismId === recipientPrismId) {
+    throw new Error('ERR_INVALID_CONTACT_GRANT_PARTICIPANTS: helperPrismId and recipientPrismId must be distinct');
+  }
+  if (!params.revokedAt && params.revokedPrismIds?.has(helperPrismId)) {
+    throw new Error(`ERR_HELPER_REVOKED: cannot grant contact access for revoked helper ${helperPrismId}`);
+  }
+  const unsigned = {
+    schema: HELPER_CONTACT_GRANT_SCHEMA,
+    grantId: params.grantId?.trim() || randomId('hcg'),
+    ownerPrismId: params.ownerIdentity.prismId,
+    ownerPublicKeyJwk: params.ownerIdentity.publicKeyJwk,
+    helperPrismId,
+    recipientPrismId,
+    issuedAt: new Date().toISOString(),
+    ...(params.expiresAt ? { expiresAt: params.expiresAt } : {}),
+    ...(params.revokedAt ? { revokedAt: params.revokedAt } : {}),
+  };
+  const digest = blake3Digest(canonicalJson(unsigned));
+  const signatureHex = await signDigestP256(params.ownerIdentity.privateKeyJwk, digest);
+  return { ...unsigned, digest, signatureHex };
+}
+
+/**
+ * Cryptographically verifies a `verdant/helper-contact-grant/1` record:
+ *   - Schema, P-256 ownerPrismId binding, BLAKE3 digest, and ECDSA P-256 signature.
+ *   - Revocation dominance (`revocation_dominates_helper_contact`): refuses if the helper is revoked.
+ *   - Rejects expired or revoked contact grants unless `allowRevokedRecord: true` (used on wire
+ *     ingest so an owner-signed contact-grant revocation is cryptographically verified before
+ *     superseding an active grant).
+ */
+export async function verifyHelperContactGrant(params: {
+  readonly grant: SignedHelperContactGrant;
+  readonly expectedOwnerPrismId?: string;
+  readonly expectedOwnerKey?: { readonly x?: string; readonly y?: string };
+  readonly expectedHelperPrismId?: string;
+  readonly expectedRecipientPrismId?: string;
+  readonly revokedPrismIds: ReadonlySet<string>;
+  readonly nowMs?: number;
+  readonly allowRevokedRecord?: boolean;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const g = params.grant;
+  if (
+    !g ||
+    g.schema !== HELPER_CONTACT_GRANT_SCHEMA ||
+    typeof g.grantId !== 'string' ||
+    !/^hcg-[0-9a-f]{8,32}$/i.test(g.grantId) ||
+    !g.ownerPrismId?.startsWith('prism:') ||
+    !g.helperPrismId?.startsWith('prism:') ||
+    !g.recipientPrismId?.startsWith('prism:') ||
+    !g.ownerPublicKeyJwk
+  ) {
+    return { ok: false, reason: 'ERR_INVALID_CONTACT_GRANT_SCHEMA' };
+  }
+  if (!prismIdMatchesP256KeySync(g.ownerPrismId, g.ownerPublicKeyJwk)) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_OWNER_KEY_MISMATCH' };
+  }
+  if (params.expectedOwnerPrismId && g.ownerPrismId !== params.expectedOwnerPrismId) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_OWNER_MISMATCH' };
+  }
+  if (
+    params.expectedOwnerKey &&
+    (g.ownerPublicKeyJwk?.x !== params.expectedOwnerKey.x ||
+      g.ownerPublicKeyJwk?.y !== params.expectedOwnerKey.y)
+  ) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_UNTRUSTED_OWNER_KEY' };
+  }
+  if (params.expectedHelperPrismId && g.helperPrismId !== params.expectedHelperPrismId) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_HELPER_MISMATCH' };
+  }
+  if (params.expectedRecipientPrismId && g.recipientPrismId !== params.expectedRecipientPrismId) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_RECIPIENT_MISMATCH' };
+  }
+  // LexLean theorem: revocation_dominates_helper_contact
+  if (!params.allowRevokedRecord && params.revokedPrismIds.has(g.helperPrismId)) {
+    return { ok: false, reason: `ERR_HELPER_REVOKED: ${g.helperPrismId} has been revoked` };
+  }
+  if (!params.allowRevokedRecord && g.revokedAt) {
+    return { ok: false, reason: `ERR_CONTACT_GRANT_REVOKED: grant ${g.grantId} was revoked` };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  if (!params.allowRevokedRecord && g.expiresAt) {
+    const expMs = Date.parse(g.expiresAt);
+    if (!Number.isFinite(expMs) || expMs <= nowMs) {
+      return { ok: false, reason: `ERR_CONTACT_GRANT_EXPIRED: grant ${g.grantId} has expired` };
+    }
+  }
+  const unsigned = {
+    schema: g.schema,
+    grantId: g.grantId,
+    ownerPrismId: g.ownerPrismId,
+    ownerPublicKeyJwk: g.ownerPublicKeyJwk,
+    helperPrismId: g.helperPrismId,
+    recipientPrismId: g.recipientPrismId,
+    issuedAt: g.issuedAt,
+    ...(g.expiresAt ? { expiresAt: g.expiresAt } : {}),
+    ...(g.revokedAt ? { revokedAt: g.revokedAt } : {}),
+  };
+  const expectedDigest = blake3Digest(canonicalJson(unsigned));
+  if (expectedDigest !== g.digest) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_DIGEST_MISMATCH' };
+  }
+  const validSig = await verifyDigestP256(g.ownerPublicKeyJwk, g.digest, g.signatureHex);
+  if (!validSig) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_SIGNATURE_INVALID' };
+  }
+  return { ok: true };
+}
+
 // ─── Browser local persistence helpers (public metadata & signed records only) ───
 
 export function loadPendingHelperInvites(): PendingHelperInviteRecord[] {
@@ -674,6 +827,27 @@ export function saveHelperRevocations(records: readonly SignedHelperRevocation[]
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     window.localStorage.setItem(REVOCATIONS_STORAGE_KEY, JSON.stringify(records));
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function loadHelperContactGrants(): SignedHelperContactGrant[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(CONTACT_GRANTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SignedHelperContactGrant[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveHelperContactGrants(records: readonly SignedHelperContactGrant[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(CONTACT_GRANTS_STORAGE_KEY, JSON.stringify(records));
   } catch {
     // Non-fatal
   }

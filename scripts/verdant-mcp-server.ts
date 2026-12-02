@@ -63,12 +63,21 @@ import {
 } from '../src/engine/verdantStitchSync';
 import {
   HELPER_AUTHORIZATION_SCHEMA,
+  HELPER_CONTACT_GRANT_SCHEMA,
   HELPER_REVOCATION_SCHEMA,
   verifyHelperAuthorization,
+  verifyHelperContactGrant,
   verifyHelperRevocation,
   type SignedHelperAuthorization,
+  type SignedHelperContactGrant,
   type SignedHelperRevocation,
 } from '../src/engine/verdantHelperOnboarding';
+import {
+  canHelperCommunicateInThread,
+  selectLatestHelperContactGrants,
+  validateHelperSubthread,
+  type HelperSubthreadKind,
+} from '../src/engine/verdantHelperIsolation';
 import {
   createSignedEnvelopeV2,
   verifyEnvelopeV2,
@@ -160,6 +169,7 @@ export interface ThreadParticipant {
   readonly kind: ActorKind;
   readonly label?: string;
   readonly githubHandle?: string;
+  readonly ownerPrismId?: string;
 }
 
 export interface UniversalThreadRecord {
@@ -169,6 +179,8 @@ export interface UniversalThreadRecord {
   readonly cardinality: ThreadCardinality;
   readonly mlsEpoch: number;
   readonly participants: readonly ThreadParticipant[];
+  readonly parentThreadId?: string;
+  readonly subthreadKind?: HelperSubthreadKind;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -479,6 +491,8 @@ export const VERDANT_MCP_TOOLS = [
       properties: {
         title: { type: 'string', minLength: 1 },
         cardinality: { type: 'string', enum: ['self', 'dyadic', 'multi-party'] },
+        parentThreadId: { type: 'string', minLength: 1 },
+        subthreadKind: { type: 'string', enum: ['helper2helper'] },
         participants: {
           type: 'array',
           items: {
@@ -488,6 +502,7 @@ export const VERDANT_MCP_TOOLS = [
               kind: { type: 'string', enum: ['human', 'agent'] },
               label: { type: 'string' },
               githubHandle: { type: 'string' },
+              ownerPrismId: { type: 'string' },
             },
             required: ['prismId', 'kind'],
           },
@@ -1379,15 +1394,28 @@ export class VerdantMcpRuntime {
     readonly title: string;
     readonly cardinality: ThreadCardinality;
     readonly participants?: readonly ThreadParticipant[];
+    readonly parentThreadId?: string;
+    readonly subthreadKind?: HelperSubthreadKind;
   }): Promise<UniversalThreadRecord> {
     const id = await this.ensureInitialized();
+    const localOwnerPrismId = this.getLocalHelperOwnerPrismId();
+    const selfParticipant: ThreadParticipant = {
+      prismId: id.prismId,
+      kind: 'agent',
+      label: 'verdant-mcp',
+      ...(localOwnerPrismId ? { ownerPrismId: localOwnerPrismId } : {}),
+    };
     const baseParticipants: ThreadParticipant[] =
       params.participants && params.participants.length > 0
-        ? [...params.participants]
-        : [{ prismId: id.prismId, kind: 'agent', label: 'verdant-mcp' }];
+        ? params.participants.map((p) =>
+            p.prismId === id.prismId && !p.ownerPrismId && localOwnerPrismId
+              ? { ...p, ownerPrismId: localOwnerPrismId }
+              : p,
+          )
+        : [selfParticipant];
 
     if (!baseParticipants.some((p) => p.prismId === id.prismId)) {
-      baseParticipants.push({ prismId: id.prismId, kind: 'agent', label: 'verdant-mcp' });
+      baseParticipants.push(selfParticipant);
     }
     if (params.cardinality === 'self' && baseParticipants.length !== 1) {
       throw new Error('refused: self thread must have exactly 1 participant');
@@ -1399,8 +1427,32 @@ export class VerdantMcpRuntime {
       throw new Error('refused: multi-party (RFC 9420 MLS) thread requires 3 or more participants');
     }
 
+    const revokedIds = this.getRevokedHelperPrismIds();
+    const subCheck = validateHelperSubthread({
+      participants: baseParticipants,
+      subthreadKind: params.subthreadKind,
+      parentThreadId: params.parentThreadId,
+      revokedPrismIds: revokedIds,
+    });
+    if (!subCheck.ok) {
+      throw new Error(`refused ${subCheck.code}: ${subCheck.reason}`);
+    }
+    const channelCheck = canHelperCommunicateInThread({
+      helperPrismId: id.prismId,
+      helperOwnerPrismId: localOwnerPrismId,
+      thread: {
+        subthreadKind: params.subthreadKind,
+        participants: baseParticipants,
+      },
+      helperContactGrants: this.getHelperContactGrants(),
+      revokedPrismIds: revokedIds,
+    });
+    if (!channelCheck.ok) {
+      throw new Error(`refused ${channelCheck.code}: ${channelCheck.reason}`);
+    }
+
     const now = new Date().toISOString();
-    const threadId = `thr-${blake3Digest(canonicalJson({ title: params.title, now, p: baseParticipants })).slice(7, 19)}`;
+    const threadId = `thr-${blake3Digest(canonicalJson({ title: params.title, now, p: baseParticipants, ...(params.parentThreadId ? { parentThreadId: params.parentThreadId } : {}), ...(params.subthreadKind ? { subthreadKind: params.subthreadKind } : {}) })).slice(7, 19)}`;
     const record: UniversalThreadRecord = {
       schema: 'verdant/universal-thread/1',
       id: threadId,
@@ -1408,6 +1460,8 @@ export class VerdantMcpRuntime {
       cardinality: params.cardinality,
       mlsEpoch: 1,
       participants: baseParticipants,
+      ...(params.parentThreadId ? { parentThreadId: params.parentThreadId } : {}),
+      ...(params.subthreadKind ? { subthreadKind: params.subthreadKind } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1877,6 +1931,26 @@ export class VerdantMcpRuntime {
         ingested += 1;
         return;
       }
+      if (msg?.type === HELPER_CONTACT_GRANT_SCHEMA && (msg as { helperContactGrant?: SignedHelperContactGrant }).helperContactGrant?.grantId) {
+        const grant = (msg as { helperContactGrant: SignedHelperContactGrant }).helperContactGrant;
+        const localOwner =
+          this.identity && grant.helperPrismId === this.identity.prismId
+            ? this.getLocalHelperOwnerPrismId() ?? undefined
+            : this.getStudioAdapter().readPeerProfiles()[grant.helperPrismId]?.ownerPrismId;
+        const verdict = await verifyHelperContactGrant({
+          grant,
+          expectedOwnerPrismId: localOwner,
+          revokedPrismIds: this.getRevokedHelperPrismIds(),
+          allowRevokedRecord: Boolean(grant.revokedAt),
+        });
+        if (!verdict.ok) {
+          refused.push({ eventId: `contact-grant:${grant.grantId}`, reason: verdict.reason });
+          return;
+        }
+        this.recordVerifiedHelperContactGrant(grant);
+        ingested += 1;
+        return;
+      }
       if (msg?.type === SUBSTRATE_PROFILE_SCHEMA && msg.profile?.prismId) {
         if (this.getRevokedHelperPrismIds().has(msg.profile.prismId)) {
           refused.push({
@@ -2116,6 +2190,24 @@ export class VerdantMcpRuntime {
     }
     const senderPrismId = params.senderOverride?.prismId ?? id.prismId;
     const senderKind = params.senderOverride?.kind ?? 'agent';
+    if (senderKind === 'agent') {
+      const helperOwnerPrismId =
+        senderPrismId === id.prismId
+          ? this.getLocalHelperOwnerPrismId()
+          : thread.participants.find((p) => p.prismId === senderPrismId)?.ownerPrismId ??
+            this.getStudioAdapter().readPeerProfiles()[senderPrismId]?.ownerPrismId ??
+            null;
+      const channelCheck = canHelperCommunicateInThread({
+        helperPrismId: senderPrismId,
+        helperOwnerPrismId,
+        thread,
+        helperContactGrants: this.getHelperContactGrants(),
+        revokedPrismIds: this.getRevokedHelperPrismIds(),
+      });
+      if (!channelCheck.ok) {
+        throw new Error(`refused ${channelCheck.code}: ${channelCheck.reason}`);
+      }
+    }
     const at = new Date().toISOString();
     const unsigned = {
       schema: 'verdant/thread-event/1' as const,
@@ -2552,6 +2644,7 @@ export class VerdantMcpRuntime {
         fetchImpl: this.fetchImpl,
         getIdentity: () => this.ensureInitialized(),
         getLocalIpnsName: async () => this.getLocalMailboxIpnsName(),
+        getOwnerPrismId: () => this.getLocalHelperOwnerPrismId(),
         publishProfileToIpns: async (profile, opts) => {
           const id = await this.ensureInitialized();
           await this.publishRelayPayloadToPublicIpns(
@@ -3211,6 +3304,64 @@ export class VerdantMcpRuntime {
     }
   }
 
+  getLocalHelperOwnerPrismId(): string | null {
+    const authzPath = join(this.dataDir, 'helper-authorization.json');
+    if (existsSync(authzPath)) {
+      try {
+        const authz = JSON.parse(readFileSync(authzPath, 'utf8')) as { ownerPrismId?: string };
+        if (typeof authz.ownerPrismId === 'string' && authz.ownerPrismId.startsWith('prism:')) {
+          return authz.ownerPrismId;
+        }
+      } catch {
+        // Fall through
+      }
+    }
+    const pendingPath = join(this.dataDir, 'pending-helper-join.json');
+    if (existsSync(pendingPath)) {
+      try {
+        const pending = JSON.parse(readFileSync(pendingPath, 'utf8')) as { ownerPrismId?: string };
+        if (typeof pending.ownerPrismId === 'string' && pending.ownerPrismId.startsWith('prism:')) {
+          return pending.ownerPrismId;
+        }
+      } catch {
+        // Fall through
+      }
+    }
+    const fromMem = (this.identity as { delegation?: { delegatorPrismId?: string } } | null)?.delegation?.delegatorPrismId;
+    if (typeof fromMem === 'string' && fromMem.startsWith('prism:')) return fromMem;
+    if (existsSync(this.identityPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.identityPath, 'utf8')) as {
+          delegation?: { delegatorPrismId?: string };
+        };
+        if (typeof raw.delegation?.delegatorPrismId === 'string' && raw.delegation.delegatorPrismId.startsWith('prism:')) {
+          return raw.delegation.delegatorPrismId;
+        }
+      } catch {
+        // Ignore malformed identity file
+      }
+    }
+    return null;
+  }
+
+  getHelperContactGrants(): SignedHelperContactGrant[] {
+    const path = join(this.dataDir, 'helper-contact-grants.json');
+    if (!existsSync(path)) return [];
+    try {
+      const list = JSON.parse(readFileSync(path, 'utf8')) as SignedHelperContactGrant[];
+      return Array.isArray(list) ? selectLatestHelperContactGrants(list) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private recordVerifiedHelperContactGrant(grant: SignedHelperContactGrant): void {
+    const path = join(this.dataDir, 'helper-contact-grants.json');
+    const cur = this.getHelperContactGrants();
+    const next = selectLatestHelperContactGrants([...cur, grant]);
+    writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`);
+  }
+
   private assertLocalHelperAuthorized(toolName: string, localPrismId: string): void {
     // LexLean theorem: revocation_dominates_helper_access
     if (this.getRevokedHelperPrismIds().has(localPrismId)) {
@@ -3269,6 +3420,12 @@ export class VerdantMcpRuntime {
               participants: Array.isArray(args.participants)
                 ? (args.participants as ThreadParticipant[])
                 : undefined,
+              ...(typeof args.parentThreadId === 'string' && args.parentThreadId.trim()
+                ? { parentThreadId: args.parentThreadId.trim() }
+                : {}),
+              ...(args.subthreadKind === 'helper2helper'
+                ? { subthreadKind: 'helper2helper' as const }
+                : {}),
             }),
           };
           break;

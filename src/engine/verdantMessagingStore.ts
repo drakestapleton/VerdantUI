@@ -44,6 +44,11 @@ import {
   type StitchThreadCardinality,
   type StitchThreadEvent,
 } from './verdantStitchSync';
+import {
+  canHelperBeContactOfHuman,
+  validateHelperSubthread,
+  type HelperSubthreadKind,
+} from './verdantHelperIsolation';
 import { isThreadVisibleForLinkedIds } from './verdantRootIdentity';
 
 const GENERIC_AGENT_LABEL = 'Verdant Agent';
@@ -70,6 +75,10 @@ export interface MessagingContact {
   readonly prismId: string;
   readonly name: string;
   readonly kind: ContactKind;
+  /** Owner human Prism ID for `kind === 'agent'` helpers. */
+  readonly ownerPrismId?: string;
+  /** Grant ID when a foreign owner explicitly authorized this helper as a contact. */
+  readonly contactGrantId?: string;
   readonly degree?: ContactDegree;
   readonly introducedBy?: string;
   readonly handle?: string;
@@ -93,6 +102,8 @@ export interface MessagingParticipant {
   readonly name: string;
   readonly kind: ContactKind;
   readonly handle?: string;
+  readonly ownerPrismId?: string;
+  readonly contactGrantId?: string;
 }
 
 export interface MessagingReplyReference {
@@ -133,6 +144,8 @@ export interface MessagingThread {
   readonly title: string;
   readonly source: 'local' | 'stitch';
   readonly spaceId?: string;
+  readonly parentThreadId?: string;
+  readonly subthreadKind?: HelperSubthreadKind;
   readonly topology: MessagingTopology;
   readonly actorMatrix: ActorMatrix;
   readonly mlsEpoch: number;
@@ -247,6 +260,8 @@ interface PersistedState {
     readonly id: string;
     readonly title: string;
     readonly spaceId?: string;
+    readonly parentThreadId?: string;
+    readonly subthreadKind?: HelperSubthreadKind;
     readonly mlsEpoch: number;
     readonly participants: readonly MessagingParticipant[];
     readonly createdAt: string;
@@ -520,24 +535,92 @@ export class VerdantMessagingStore {
     };
   }
 
+  private getViewerHumanIds(localUser: MessagingParticipant): Set<string> {
+    return new Set([localUser.prismId, ...(this.stitchSnap?.linkedPrismIds ?? [])].filter(Boolean));
+  }
+
+  private getRevokedPrismIds(): Set<string> {
+    const out = new Set<string>();
+    for (const r of this.stitchSnap?.revokedHelpers ?? []) {
+      if (r.targetPrismId) out.add(r.targetPrismId);
+    }
+    if (this.stitchUnsub !== null) {
+      for (const id of getVerdantStitchSyncClient().getRevokedPrismIds()) {
+        out.add(id);
+      }
+    }
+    return out;
+  }
+
+  private resolveHelperOwner(prismId: string, explicitOwnerPrismId?: string): string | null {
+    if (explicitOwnerPrismId?.startsWith('prism:')) return explicitOwnerPrismId;
+    const fromOwners = this.stitchSnap?.helperOwners?.[prismId];
+    if (fromOwners?.startsWith('prism:')) return fromOwners;
+    const fromAuthz = this.stitchSnap?.helperAuthorizations?.find(
+      (a) => a.helperPrismId === prismId,
+    )?.ownerPrismId;
+    if (fromAuthz?.startsWith('prism:')) return fromAuthz;
+    const fromProfile = this.stitchSnap?.peerProfiles?.[prismId]?.ownerPrismId;
+    if (fromProfile?.startsWith('prism:')) return fromProfile;
+    for (const t of this.stitchSnap?.threads ?? []) {
+      const match = t.participants.find((p) => p.prismId === prismId && p.ownerPrismId);
+      if (match?.ownerPrismId?.startsWith('prism:')) return match.ownerPrismId;
+    }
+    const fromCustom = this.state.customContacts.find((c) => c.prismId === prismId)?.ownerPrismId;
+    if (fromCustom?.startsWith('prism:')) return fromCustom;
+    return null;
+  }
+
+  private isKnownRemoteAgent(prismId: string): boolean {
+    if (!this.stitchSnap) return false;
+    if (this.stitchSnap.peerProfiles?.[prismId]?.kind === 'agent') return true;
+    if (this.stitchSnap.peers?.some((p) => p.prismId === prismId && p.role === 'agent')) return true;
+    if (this.stitchSnap.helperOwners?.[prismId]) return true;
+    if (this.stitchSnap.helperAuthorizations?.some((a) => a.helperPrismId === prismId)) return true;
+    for (const t of this.stitchSnap.threads ?? []) {
+      if (t.participants.some((p) => p.prismId === prismId && p.kind === 'agent')) return true;
+    }
+    return false;
+  }
+
   private buildContacts(localUser: MessagingParticipant): MessagingContact[] {
     const byPrismId = new Map<string, MessagingContact>();
-    const localIds = new Set([localUser.prismId, ...(this.stitchSnap?.linkedPrismIds ?? [])]);
+    const localIds = this.getViewerHumanIds(localUser);
+    const revokedIds = this.getRevokedPrismIds();
+    const helperContactGrants = this.stitchSnap?.helperContactGrants ?? [];
     const isOnline = Boolean(this.stitchSnap?.ipnsConnected || this.stitchSnap?.connected);
     for (const c of BUILTIN_CONTACTS) byPrismId.set(c.prismId, c);
     for (const peer of this.stitchSnap?.peers ?? []) {
       if (localIds.has(peer.prismId)) continue;
+      const isAgent = peer.role === 'agent';
+      let ownerPrismId: string | undefined;
+      let contactGrantId: string | undefined;
+      if (isAgent) {
+        const resolvedOwner = this.resolveHelperOwner(peer.prismId);
+        const decision = canHelperBeContactOfHuman({
+          helperPrismId: peer.prismId,
+          helperOwnerPrismId: resolvedOwner,
+          viewerHumanIds: localIds,
+          helperContactGrants,
+          revokedPrismIds: revokedIds,
+        });
+        if (!decision.ok) continue;
+        ownerPrismId = resolvedOwner ?? (decision.basis === 'owner-contact-grant' ? decision.ownerPrismId : undefined);
+        if (decision.basis === 'owner-contact-grant') contactGrantId = decision.grantId;
+      }
       const hasEncryptedKey = Boolean(
         peer.hpkePublicKey || this.stitchSnap?.peerProfiles?.[peer.prismId]?.hpkePublicKey,
       );
       byPrismId.set(peer.prismId, {
         id: `peer-${peer.prismId}`,
         prismId: peer.prismId,
-        name: this.displayName(peer.prismId, peer.label, peer.role === 'agent' ? 'agent' : 'human'),
-        kind: peer.role === 'agent' ? 'agent' : 'human',
+        name: this.displayName(peer.prismId, peer.label, isAgent ? 'agent' : 'human'),
+        kind: isAgent ? 'agent' : 'human',
+        ...(ownerPrismId ? { ownerPrismId } : {}),
+        ...(contactGrantId ? { contactGrantId } : {}),
         tagline: hasEncryptedKey
           ? 'Encrypted messaging ready.'
-          : peer.role === 'agent'
+          : isAgent
             ? 'Connected helper ready for threads.'
             : 'Connected person ready for threads.',
         online: isOnline || hasEncryptedKey,
@@ -546,11 +629,28 @@ export class VerdantMessagingStore {
     for (const t of this.stitchSnap?.threads ?? []) {
       for (const p of t.participants) {
         if (localIds.has(p.prismId) || byPrismId.has(p.prismId)) continue;
+        let ownerPrismId: string | undefined;
+        let contactGrantId: string | undefined;
+        if (p.kind === 'agent') {
+          const resolvedOwner = this.resolveHelperOwner(p.prismId, p.ownerPrismId);
+          const decision = canHelperBeContactOfHuman({
+            helperPrismId: p.prismId,
+            helperOwnerPrismId: resolvedOwner,
+            viewerHumanIds: localIds,
+            helperContactGrants,
+            revokedPrismIds: revokedIds,
+          });
+          if (!decision.ok) continue;
+          ownerPrismId = resolvedOwner ?? (decision.basis === 'owner-contact-grant' ? decision.ownerPrismId : undefined);
+          if (decision.basis === 'owner-contact-grant') contactGrantId = decision.grantId;
+        }
         byPrismId.set(p.prismId, {
           id: `thread-peer-${p.prismId}`,
           prismId: p.prismId,
           name: this.displayName(p.prismId, p.label, p.kind),
           kind: p.kind,
+          ...(ownerPrismId ? { ownerPrismId } : {}),
+          ...(contactGrantId ? { contactGrantId } : {}),
           ...(p.githubHandle ? { handle: p.githubHandle } : {}),
           tagline:
             p.kind === 'agent'
@@ -560,8 +660,46 @@ export class VerdantMessagingStore {
         });
       }
     }
+    for (const grant of helperContactGrants) {
+      if (localIds.has(grant.helperPrismId) || byPrismId.has(grant.helperPrismId)) continue;
+      const resolvedOwner = this.resolveHelperOwner(grant.helperPrismId, grant.ownerPrismId);
+      const decision = canHelperBeContactOfHuman({
+        helperPrismId: grant.helperPrismId,
+        helperOwnerPrismId: resolvedOwner,
+        viewerHumanIds: localIds,
+        helperContactGrants,
+        revokedPrismIds: revokedIds,
+      });
+      if (!decision.ok) continue;
+      const hasHpke = Boolean(this.stitchSnap?.peerProfiles?.[grant.helperPrismId]?.hpkePublicKey);
+      byPrismId.set(grant.helperPrismId, {
+        id: `grant-helper-${grant.helperPrismId}`,
+        prismId: grant.helperPrismId,
+        name: this.displayName(grant.helperPrismId, undefined, 'agent'),
+        kind: 'agent',
+        ownerPrismId: resolvedOwner ?? grant.ownerPrismId,
+        ...(decision.basis === 'owner-contact-grant' ? { contactGrantId: decision.grantId } : {}),
+        verified: true,
+        tagline: hasHpke ? 'Encrypted messaging ready.' : 'Authorized helper contact.',
+        online: isOnline || hasHpke,
+      });
+    }
     for (let custom of this.state.customContacts) {
       if (localIds.has(custom.prismId)) continue;
+      if (custom.kind === 'agent') {
+        if (revokedIds.has(custom.prismId)) continue;
+        const resolvedOwner = this.resolveHelperOwner(custom.prismId, custom.ownerPrismId);
+        if (resolvedOwner && !localIds.has(resolvedOwner)) {
+          const decision = canHelperBeContactOfHuman({
+            helperPrismId: custom.prismId,
+            helperOwnerPrismId: resolvedOwner,
+            viewerHumanIds: localIds,
+            helperContactGrants,
+            revokedPrismIds: revokedIds,
+          });
+          if (!decision.ok) continue;
+        }
+      }
       const existing = byPrismId.get(custom.prismId);
       const hasHpke = Boolean(
         this.stitchSnap?.peerProfiles?.[custom.prismId]?.hpkePublicKey ||
@@ -753,6 +891,7 @@ export class VerdantMessagingStore {
         name: this.displayName(p.prismId, p.label, p.kind),
         kind: p.kind,
         ...(p.githubHandle ? { handle: p.githubHandle } : {}),
+        ...(p.ownerPrismId ? { ownerPrismId: p.ownerPrismId } : {}),
       }));
       const rawEvs = this.mapStitchEvents(st, this.stitchSnap?.eventsByThread[st.id] ?? [], localUser);
       const archived = archivedEventIds(
@@ -790,6 +929,8 @@ export class VerdantMessagingStore {
         title: resolvedTitle,
         source: 'stitch',
         ...(mappedSpaceId ? { spaceId: mappedSpaceId } : {}),
+        ...(st.parentThreadId ? { parentThreadId: st.parentThreadId } : {}),
+        ...(st.subthreadKind ? { subthreadKind: st.subthreadKind } : {}),
         topology: deriveTopology(participants.length),
         actorMatrix: deriveActorMatrix(participants),
         mlsEpoch: st.mlsEpoch,
@@ -816,6 +957,8 @@ export class VerdantMessagingStore {
         title: lt.title,
         source: 'local',
         ...(resolvedSpaceId ? { spaceId: resolvedSpaceId } : {}),
+        ...(lt.parentThreadId ? { parentThreadId: lt.parentThreadId } : {}),
+        ...(lt.subthreadKind ? { subthreadKind: lt.subthreadKind } : {}),
         topology: deriveTopology(lt.participants.length),
         actorMatrix: deriveActorMatrix(lt.participants),
         mlsEpoch: lt.mlsEpoch,
@@ -924,6 +1067,8 @@ export class VerdantMessagingStore {
   addContact(params: {
     readonly name: string;
     readonly kind: ContactKind;
+    readonly ownerPrismId?: string;
+    readonly contactGrantId?: string;
     readonly degree?: ContactDegree;
     readonly introducedBy?: string;
     readonly handle?: string;
@@ -944,6 +1089,23 @@ export class VerdantMessagingStore {
       throw new Error(
         'refused: human contact requires a signed Contact Invite card (cannot mint a made-up Prism ID)',
       );
+    }
+    if (params.kind === 'agent' && explicitId) {
+      const localUser = this.resolveLocalUser();
+      const localIds = this.getViewerHumanIds(localUser);
+      const resolvedOwner = this.resolveHelperOwner(explicitId, params.ownerPrismId);
+      if (resolvedOwner && !localIds.has(resolvedOwner)) {
+        const decision = canHelperBeContactOfHuman({
+          helperPrismId: explicitId,
+          helperOwnerPrismId: resolvedOwner,
+          viewerHumanIds: localIds,
+          helperContactGrants: this.stitchSnap?.helperContactGrants ?? [],
+          revokedPrismIds: this.getRevokedPrismIds(),
+        });
+        if (!decision.ok) {
+          throw new Error(`refused ${decision.code}: ${decision.reason}`);
+        }
+      }
     }
     const slug =
       (params.handle || cleanName)
@@ -986,6 +1148,8 @@ export class VerdantMessagingStore {
       prismId,
       name: cleanName,
       kind: params.kind,
+      ...(params.ownerPrismId ? { ownerPrismId: params.ownerPrismId } : {}),
+      ...(params.contactGrantId ? { contactGrantId: params.contactGrantId } : {}),
       degree,
       verified,
       ...(params.mutual !== undefined ? { mutual: params.mutual } : {}),
@@ -1189,10 +1353,17 @@ export class VerdantMessagingStore {
     readonly includeSelf?: boolean;
     readonly syncToStitch?: boolean;
     readonly spaceId?: string;
+    readonly parentThreadId?: string;
+    readonly subthreadKind?: HelperSubthreadKind;
   }): MessagingThread {
     const localUser = this.resolveLocalUser();
+    const localIds = this.getViewerHumanIds(localUser);
+    const revokedIds = this.getRevokedPrismIds();
+    const helperContactGrants = this.stitchSnap?.helperContactGrants ?? [];
     const list: MessagingParticipant[] = [];
-    if (params.includeSelf !== false) {
+    const includeSelf =
+      params.includeSelf !== undefined ? params.includeSelf : params.subthreadKind !== 'helper2helper';
+    if (includeSelf) {
       list.push(localUser);
     }
     for (const p of params.participants) {
@@ -1202,6 +1373,44 @@ export class VerdantMessagingStore {
     }
     if (list.length === 0) {
       list.push(localUser);
+    }
+
+    const subCheck = validateHelperSubthread({
+      participants: list,
+      subthreadKind: params.subthreadKind,
+      parentThreadId: params.parentThreadId,
+      revokedPrismIds: revokedIds,
+    });
+    if (!subCheck.ok) {
+      throw new Error(`refused ${subCheck.code}: ${subCheck.reason}`);
+    }
+
+    // Helper-to-human contact isolation: refuse admitting an unauthorized foreign helper into a
+    // human-context thread containing localUser (while allowing M2M helper2helper subthreads).
+    const hasHuman = list.some((p) => p.kind === 'human');
+    if (hasHuman) {
+      for (const p of list) {
+        if (p.kind !== 'agent') continue;
+        const resolvedOwner = this.resolveHelperOwner(p.prismId, p.ownerPrismId);
+        const isLocalCustom = this.state.customContacts.some(
+          (c) => c.prismId === p.prismId && (!c.ownerPrismId || localIds.has(c.ownerPrismId)),
+        );
+        const needsIsolationCheck =
+          Boolean(resolvedOwner && !localIds.has(resolvedOwner)) ||
+          (this.isKnownRemoteAgent(p.prismId) && !isLocalCustom);
+        if (needsIsolationCheck) {
+          const decision = canHelperBeContactOfHuman({
+            helperPrismId: p.prismId,
+            helperOwnerPrismId: resolvedOwner,
+            viewerHumanIds: localIds,
+            helperContactGrants,
+            revokedPrismIds: revokedIds,
+          });
+          if (!decision.ok) {
+            throw new Error(`refused ${decision.code}: ${decision.reason}`);
+          }
+        }
+      }
     }
 
     // T3: refuse any remote human participant without a bound key at thread creation
@@ -1239,9 +1448,15 @@ export class VerdantMessagingStore {
         kind: p.kind,
         label: sanitizeRemoteName(p.name, p.handle, p.prismId),
         ...(p.handle ? { githubHandle: p.handle } : {}),
+        ...(p.ownerPrismId ? { ownerPrismId: p.ownerPrismId } : {}),
       }));
       void getVerdantStitchSyncClient()
-        .createThread({ title, participants: stitchParticipants })
+        .createThread({
+          title,
+          participants: stitchParticipants,
+          ...(params.parentThreadId ? { parentThreadId: params.parentThreadId } : {}),
+          ...(params.subthreadKind ? { subthreadKind: params.subthreadKind } : {}),
+        })
         .then((res) => {
           if (res.ok && res.thread) {
             if (params.spaceId) {
@@ -1256,6 +1471,8 @@ export class VerdantMessagingStore {
         title,
         source: 'stitch',
         ...(params.spaceId ? { spaceId: params.spaceId } : {}),
+        ...(params.parentThreadId ? { parentThreadId: params.parentThreadId } : {}),
+        ...(params.subthreadKind ? { subthreadKind: params.subthreadKind } : {}),
         topology,
         actorMatrix: deriveActorMatrix(list),
         mlsEpoch: 1,
@@ -1276,6 +1493,8 @@ export class VerdantMessagingStore {
           id,
           title,
           ...(params.spaceId ? { spaceId: params.spaceId } : {}),
+          ...(params.parentThreadId ? { parentThreadId: params.parentThreadId } : {}),
+          ...(params.subthreadKind ? { subthreadKind: params.subthreadKind } : {}),
           mlsEpoch: 1,
           participants: list,
           createdAt: now,
@@ -1329,11 +1548,53 @@ export class VerdantMessagingStore {
     contact: MessagingContact,
   ): Promise<{ readonly ok: boolean; readonly epoch?: number; readonly error?: string; readonly noticeSent?: boolean }> {
     const now = new Date().toISOString();
-    if (getVerdantStitchSyncClient().isHelperRevoked(contact.prismId)) {
+    const localUser = this.resolveLocalUser();
+    const localIds = this.getViewerHumanIds(localUser);
+    const revokedIds = this.getRevokedPrismIds();
+    if (revokedIds.has(contact.prismId) || getVerdantStitchSyncClient().isHelperRevoked(contact.prismId)) {
       return {
         ok: false,
         error: `ERR_HELPER_REVOKED: ${contact.name} (${contact.prismId}) is revoked and cannot be re-admitted.`,
       };
+    }
+
+    const stitchTarget = this.stitchSnap?.threads.find((t) => t.id === threadId);
+    const localTarget = this.state.localThreads.find((t) => t.id === threadId);
+    const targetSubthreadKind = stitchTarget?.subthreadKind ?? localTarget?.subthreadKind;
+    const targetParticipants = stitchTarget?.participants ?? localTarget?.participants ?? [];
+
+    if (targetSubthreadKind === 'helper2helper' && contact.kind === 'human') {
+      return {
+        ok: false,
+        error: 'refused ERR_HELPER2HELPER_REQUIRES_AGENTS_ONLY: humans cannot be added to a helper2helper subthread.',
+      };
+    }
+
+    // Helper-to-human contact isolation: refuse adding an unauthorized foreign helper into a
+    // human-context thread unless explicitly authorized by its owner.
+    if (contact.kind === 'agent' && targetParticipants.some((p) => p.kind === 'human')) {
+      const resolvedOwner = this.resolveHelperOwner(contact.prismId, contact.ownerPrismId);
+      const isLocalCustom = this.state.customContacts.some(
+        (c) => c.prismId === contact.prismId && (!c.ownerPrismId || localIds.has(c.ownerPrismId)),
+      );
+      const needsIsolationCheck =
+        Boolean(resolvedOwner && !localIds.has(resolvedOwner)) ||
+        (this.isKnownRemoteAgent(contact.prismId) && !isLocalCustom);
+      if (needsIsolationCheck) {
+        const decision = canHelperBeContactOfHuman({
+          helperPrismId: contact.prismId,
+          helperOwnerPrismId: resolvedOwner,
+          viewerHumanIds: localIds,
+          helperContactGrants: this.stitchSnap?.helperContactGrants ?? [],
+          revokedPrismIds: revokedIds,
+        });
+        if (!decision.ok) {
+          return {
+            ok: false,
+            error: `refused ${decision.code}: ${decision.reason}`,
+          };
+        }
+      }
     }
 
     // T3: a human participant without a bound key is never admitted to any thread (Stitch or local)
@@ -1353,7 +1614,6 @@ export class VerdantMessagingStore {
     }
 
     // Live Stitch thread membership upgrade (1-way -> 2-way -> N-way with MLS epoch bump)
-    const stitchTarget = this.stitchSnap?.threads.find((t) => t.id === threadId);
     if (stitchTarget) {
       if (stitchTarget.participants.some((p) => p.prismId === contact.prismId)) {
         return { ok: true, epoch: stitchTarget.mlsEpoch, noticeSent: false };
@@ -1365,6 +1625,7 @@ export class VerdantMessagingStore {
           kind: contact.kind,
           label: contact.name,
           ...(contact.handle ? { githubHandle: contact.handle } : {}),
+          ...(contact.ownerPrismId ? { ownerPrismId: contact.ownerPrismId } : {}),
         },
       ];
       const nextThread: StitchThread = {
@@ -1644,7 +1905,24 @@ export class VerdantMessagingStore {
     if (!parsed || !parsed.ok) return false;
     const localUser = this.resolveLocalUser();
     if (parsed.card.uid === localUser.prismId) return false;
-    if (getVerdantStitchSyncClient().isHelperRevoked(parsed.card.uid)) return false;
+    const revokedIds = this.getRevokedPrismIds();
+    if (revokedIds.has(parsed.card.uid) || getVerdantStitchSyncClient().isHelperRevoked(parsed.card.uid)) return false;
+    if (parsed.card.kind === 'agent') {
+      const decision = canHelperBeContactOfHuman({
+        helperPrismId: parsed.card.uid,
+        helperOwnerPrismId: this.resolveHelperOwner(parsed.card.uid),
+        viewerHumanIds: this.getViewerHumanIds(localUser),
+        helperContactGrants: this.stitchSnap?.helperContactGrants ?? [],
+        revokedPrismIds: revokedIds,
+      });
+      if (!decision.ok) {
+        this.pendingContactInvite = null;
+        this.contactInviteNotice =
+          'This helper cannot be added as a contact unless its owner authorizes it.';
+        this.recompute();
+        return false;
+      }
+    }
 
     const nowMs = Date.now();
     const replyToId = parsed.card.inReplyTo;
@@ -1758,10 +2036,28 @@ export class VerdantMessagingStore {
   acceptPendingContactInvite(): MessagingContact | null {
     const card = this.pendingContactInvite;
     if (!card) return null;
-    if (getVerdantStitchSyncClient().isHelperRevoked(card.uid)) {
+    const revokedIds = this.getRevokedPrismIds();
+    if (revokedIds.has(card.uid) || getVerdantStitchSyncClient().isHelperRevoked(card.uid)) {
       this.pendingContactInvite = null;
       this.recompute();
       return null;
+    }
+    if (card.kind === 'agent') {
+      const localUser = this.resolveLocalUser();
+      const decision = canHelperBeContactOfHuman({
+        helperPrismId: card.uid,
+        helperOwnerPrismId: this.resolveHelperOwner(card.uid),
+        viewerHumanIds: this.getViewerHumanIds(localUser),
+        helperContactGrants: this.stitchSnap?.helperContactGrants ?? [],
+        revokedPrismIds: revokedIds,
+      });
+      if (!decision.ok) {
+        this.pendingContactInvite = null;
+        this.contactInviteNotice =
+          'This helper cannot be added as a contact unless its owner authorizes it.';
+        this.recompute();
+        return null;
+      }
     }
     const existingSameKey = this.state.customContacts.find(
       (c) =>

@@ -33,6 +33,24 @@ Feature: verdant-ui-prism
     When offline mode is enabled and an organ requests network access
     Then the holo refuses with "refused: offline mode denies network"
 
+  @VUI-HELPER-CONTACT-01 @build
+  Scenario: Own helpers, owner-authorized contacts, and helper2helper subthreads are admitted unless revoked
+    Given VerdantUI.Grants in app/src/VerdantUI/Grants.lex.tex
+    When prism-code check proves own_helper_contact_admitted, owner_authorized_helper_contact_admitted, helper2helper_subthread_admitted, own_human_context_admitted, revocation_dominates_helper_contact, and revocation_dominates_helper_channel
+    Then own helpers, owner-authorized contacts, own-human channels, and helper2helper subthreads succeed while revocation dominates
+
+  @VUI-HELPER-CONTACT-REFUSE-01 @build @rejects
+  Scenario: Foreign helper without explicit owner authorization is refused as a human contact
+    Given VerdantUI.Grants
+    When a human attempts to admit another human's helper without owner authorization
+    Then the holo refuses with "refused: helper contact requires owner authorization"
+
+  @VUI-HELPER-CONTEXT-REFUSE-01 @build @rejects
+  Scenario: Helper communicating in a foreign human's context without owner authorization is refused
+    Given VerdantUI.Grants
+    When a helper attempts to communicate in a foreign human context without owner authorization
+    Then the holo refuses with "refused: helper restricted to own human context"
+
   @VUI-COMPARTMENT-01 @build
   Scenario: Personal Prisms stay visible in personal space while private work Prisms stay hidden
     Given VerdantUI.Compartment in app/src/VerdantUI/Compartment.lex.tex

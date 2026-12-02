@@ -23,6 +23,8 @@ export interface SubstrateProfileRecord {
   readonly peerId?: string;
   readonly label?: string;
   readonly kind?: 'human' | 'agent';
+  /** Owner human Prism ID for `kind === 'agent'` helpers so peers can isolate foreign helpers. */
+  readonly ownerPrismId?: string;
   readonly substrates?: readonly string[];
   readonly transports?: readonly string[];
   readonly inboundReach?: string;

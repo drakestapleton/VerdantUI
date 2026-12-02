@@ -287,9 +287,16 @@ export const ThreadSidebar: FC<ThreadSidebarProps> = ({
                               )}
                               <span className="truncate">{thread.title}</span>
                             </span>
-                            <span className="shrink-0 rounded bg-slate-200/70 px-1 py-0.2 text-[9px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                              {thread.topology}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {thread.subthreadKind === 'helper2helper' && (
+                                <span className="rounded bg-amber-100 px-1 py-0.2 text-[9px] font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+                                  Helper coordination
+                                </span>
+                              )}
+                              <span className="rounded bg-slate-200/70 px-1 py-0.2 text-[9px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                {thread.topology}
+                              </span>
+                            </div>
                           </div>
                           <div className="mt-0.5 flex items-center justify-between gap-1">
                             <span className="truncate text-[11px] text-slate-500 dark:text-slate-400">

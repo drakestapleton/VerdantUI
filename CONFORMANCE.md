@@ -52,6 +52,9 @@ The three honesty levels (R2):
 | `VUI-GRANT-01` | `build` | Stateful organs admit local storage grants even offline, and FK-07 explicit denial always dominates any grant | `VerdantUI.Grants.stateful_organ_admits_storage`, `VerdantUI.Grants.denial_dominates_grant` |
 | `VUI-GRANT-REFUSE-01` | `build` | Explicitly denied FK-07 capabilities are refused by name | `VerdantUI.Grants.denial_dominates_grant`, refuses with `refused: denied by FK-07` |
 | `VUI-GRANT-OFFLINE-01` | `build` | Offline mode explicitly refuses network capability requests for every registered organ | `VerdantUI.Grants.offline_denies_network`, refuses with `refused: offline mode denies network` |
+| `VUI-HELPER-CONTACT-01` | `build` | Own helpers, owner-authorized cross-human helper contacts, own-human channels, and helper2helper coordination subthreads are admitted unless revoked (revocation always dominates) | `VerdantUI.Grants.own_helper_contact_admitted`, `VerdantUI.Grants.owner_authorized_helper_contact_admitted`, `VerdantUI.Grants.helper2helper_subthread_admitted`, `VerdantUI.Grants.own_human_context_admitted`, `VerdantUI.Grants.revocation_dominates_helper_contact`, `VerdantUI.Grants.revocation_dominates_helper_channel` |
+| `VUI-HELPER-CONTACT-REFUSE-01` | `build` | Another human's helper is explicitly refused as a human contact unless its owner authorizes that contact | `VerdantUI.Grants.foreign_helper_denied_without_owner_auth`, refuses with `refused: helper contact requires owner authorization` |
+| `VUI-HELPER-CONTEXT-REFUSE-01` | `build` | A helper is explicitly refused from communicating directly in a foreign human's context unless its owner authorizes cross-human contact | `VerdantUI.Grants.helper_denied_foreign_human_context`, refuses with `refused: helper restricted to own human context` |
 
 ## compartment
 
