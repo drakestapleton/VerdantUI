@@ -18,10 +18,15 @@ import { execSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ObserverStreamBus } from '../src/engine/observerStreamBus';
-import { parseLiveBundleManifest } from '../src/engine/verdantLiveUpdater';
-import { verifyCidV1RawBytes } from '../src/engine/verdantOpenTransport';
 import {
+  DEFAULT_VERDANT_GATEWAYS,
+  getDelegatedRoutingEndpoints,
+} from '../src/engine/verdantGatewayRegistry';
+import { parseLiveBundleManifest } from '../src/engine/verdantLiveUpdater';
+import {
+  DEFAULT_RELEASE_IPFS_GATEWAYS,
   createReleasePin,
+  probeReleaseIpfsGateways,
   summarizeReleaseDeployment,
   type DeploymentTargetId,
   type DeploymentTargetReceipt,
@@ -75,6 +80,102 @@ export function onlyGeneratedDirty(paths: readonly string[]): boolean {
 }
 
 /**
+ * Resolves the deduplicated list of Trustless Gateway base URLs for the `ipfs-gateway`
+ * smoke-boot probe. Supports repeatable or comma-separated `--ipfs-gateway` / `--ipfs-gateways`
+ * flags and `VERDANT_IPFS_GATEWAYS`, defaulting to all built-in trustless gateways in
+ * `DEFAULT_VERDANT_GATEWAYS` so one broken gateway never degrades a healthy release.
+ */
+export function resolveIpfsGatewayUrls(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { readonly gateways: readonly string[]; readonly explicit: boolean } {
+  const rawValues: string[] = [];
+  let flagPresent = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--ipfs-gateway' || arg === '--ipfs-gateways') {
+      flagPresent = true;
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+        rawValues.push(argv[++i]);
+      }
+    } else if (arg.startsWith('--ipfs-gateway=')) {
+      flagPresent = true;
+      rawValues.push(arg.slice('--ipfs-gateway='.length));
+    } else if (arg.startsWith('--ipfs-gateways=')) {
+      flagPresent = true;
+      rawValues.push(arg.slice('--ipfs-gateways='.length));
+    }
+  }
+
+  const dedupe = (items: readonly string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of items) {
+      for (const part of raw.split(',')) {
+        const cleaned = part.trim().replace(/\/+$/, '');
+        if (!cleaned || seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    }
+    return out;
+  };
+
+  if (flagPresent) {
+    return { gateways: dedupe(rawValues), explicit: true };
+  }
+  if (env.VERDANT_IPFS_GATEWAYS !== undefined) {
+    return { gateways: dedupe([env.VERDANT_IPFS_GATEWAYS]), explicit: true };
+  }
+  return { gateways: [...DEFAULT_RELEASE_IPFS_GATEWAYS], explicit: false };
+}
+
+/**
+ * Resolves Delegated Routing V1 endpoints for supplemental HTTP gateway provider discovery.
+ * Uses built-in delegated routing endpoints when probing default gateways, or explicit
+ * `--delegated-routing` / `VERDANT_DELEGATED_ROUTING` values when supplied.
+ */
+export function resolveDelegatedRoutingEndpoints(
+  argv: readonly string[],
+  explicitGateways: boolean,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): readonly string[] {
+  const rawValues: string[] = [];
+  let flagPresent = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--delegated-routing') {
+      flagPresent = true;
+      if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
+        rawValues.push(argv[++i]);
+      }
+    } else if (arg.startsWith('--delegated-routing=')) {
+      flagPresent = true;
+      rawValues.push(arg.slice('--delegated-routing='.length));
+    }
+  }
+
+  const dedupe = (items: readonly string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of items) {
+      for (const part of raw.split(',')) {
+        const cleaned = part.trim().replace(/\/+$/, '');
+        if (!cleaned || seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    }
+    return out;
+  };
+
+  if (flagPresent) return dedupe(rawValues);
+  if (env.VERDANT_DELEGATED_ROUTING !== undefined) return dedupe([env.VERDANT_DELEGATED_ROUTING]);
+  if (explicitGateways) return [];
+  return getDelegatedRoutingEndpoints(DEFAULT_VERDANT_GATEWAYS);
+}
+
+/**
  * Verify the mirror serves the released bundle by reading live-bundle.json until its rev
  * matches (RFC 9110 GET, cache-busted). Replaces the out-of-band Pages settings API call:
  * Pages is configured once at bootstrap (main /docs); a release only has to prove it is served.
@@ -87,17 +188,24 @@ export async function verifyMirrorServes(
   const deadline = Date.now() + (opts.timeoutMs ?? 600_000);
   let seenRev: string | null = null;
   while (Date.now() < deadline) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    const ctrl = new AbortController();
+    const reqTimer = setTimeout(() => ctrl.abort(), Math.min(15_000, Math.max(1_000, remainingMs)));
     try {
       url.searchParams.set('verify', String(Date.now()));
-      const resp = await fetch(url, { headers: { 'cache-control': 'no-cache' } });
+      const resp = await fetch(url, { headers: { 'cache-control': 'no-cache' }, signal: ctrl.signal });
       if (resp.ok) {
         seenRev = String(((await resp.json()) as { rev?: unknown }).rev ?? '');
         if (seenRev === expectedRev) return { ok: true, seenRev };
       }
     } catch {
       // transient network failure: keep polling until the deadline
+    } finally {
+      clearTimeout(reqTimer);
     }
-    await new Promise((r) => setTimeout(r, opts.intervalMs ?? 15_000));
+    const sleepMs = Math.min(opts.intervalMs ?? 15_000, Math.max(0, deadline - Date.now()));
+    if (sleepMs > 0) await new Promise((r) => setTimeout(r, sleepMs));
   }
   return { ok: false, seenRev };
 }
@@ -310,6 +418,7 @@ async function runCli(): Promise<void> {
     ordinal: number,
     state: DeploymentTargetReceipt['state'],
     reason?: string,
+    url?: string,
   ) => {
     receipts.push({
       releasePin: pinId,
@@ -318,6 +427,7 @@ async function runCli(): Promise<void> {
       ordinal,
       state,
       at: new Date().toISOString(),
+      ...(url ? { url } : {}),
       ...(reason ? { reason } : {}),
     });
   };
@@ -377,46 +487,25 @@ async function runCli(): Promise<void> {
       if (!blankFrameCar?.rootCid) {
         pushReceipt(target, 1, 'failed', 'dist/verdant-frame-cid.json missing');
       } else {
-        // Real Deploy smoke-boot gate: NEVER report verified until a live Trustless Gateway
-        // GET /ipfs/<rootCid>?format=raw returns 200 and passes CIDv1 cryptographic verification!
-        const gwBase = (argVal('--ipfs-gateway') ?? 'https://trustless-gateway.link').replace(/\/+$/, '');
-        try {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 8_000);
-          try {
-            const resp = await fetch(
-              `${gwBase}/ipfs/${encodeURIComponent(blankFrameCar.rootCid)}?format=raw`,
-              {
-                headers: { Accept: 'application/vnd.ipld.raw' },
-                signal: ctrl.signal,
-              },
+        // Real Deploy smoke-boot gate: race ALL configured Trustless Gateways (and optional
+        // Delegated Routing HTTP providers), NEVER reporting verified until at least one live
+        // gateway returns HTTP 200 and passes CIDv1 SHA-256 verification.
+        const { gateways, explicit } = resolveIpfsGatewayUrls(argv, process.env);
+        const delegatedRoutingEndpoints = resolveDelegatedRoutingEndpoints(argv, explicit, process.env);
+        const probe = await probeReleaseIpfsGateways({
+          rootCid: blankFrameCar.rootCid,
+          gateways,
+          delegatedRoutingEndpoints,
+        });
+        if (probe.ok) {
+          if (probe.failedGateways.length > 0) {
+            console.log(
+              `verdant-release: ipfs-gateway verified via [${probe.confirmingGateways.join(', ')}] (${probe.failedGateways.length} other gateway(s) failed: ${probe.failedGateways.map((g) => `${g.url} [${g.reason}]`).join('; ')})`,
             );
-            if (!resp.ok) {
-              pushReceipt(
-                target,
-                1,
-                'failed',
-                `smoke-boot probe ${gwBase}/ipfs/${blankFrameCar.rootCid} returned HTTP ${resp.status}`,
-              );
-            } else {
-              const bytes = new Uint8Array(await resp.arrayBuffer());
-              const valid = await verifyCidV1RawBytes(blankFrameCar.rootCid, bytes);
-              if (valid) {
-                pushReceipt(target, 1, 'verified');
-              } else {
-                pushReceipt(target, 1, 'failed', 'smoke-boot CIDv1 digest verification failed');
-              }
-            }
-          } finally {
-            clearTimeout(timer);
           }
-        } catch (err) {
-          pushReceipt(
-            target,
-            1,
-            'failed',
-            `smoke-boot probe ${gwBase} failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          pushReceipt(target, 1, 'verified', undefined, probe.verifiedUrl);
+        } else {
+          pushReceipt(target, 1, 'failed', probe.reason);
         }
       }
     } else {

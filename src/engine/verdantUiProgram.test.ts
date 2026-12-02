@@ -121,6 +121,35 @@ describe('VerdantUI Space release ledger', () => {
       ]),
       [{ target: 'github-mirror', state: 'verified' }],
     );
+    // Conflicting states at the same highest ordinal fail closed to `unresolved`
+    const conflict = finalTargetStates([
+      { target: 'ipfs-gateway', ordinal: 1, state: 'verified' },
+      { target: 'ipfs-gateway', ordinal: 1, state: 'failed' },
+    ]);
+    assert.equal(conflict[0]?.state, 'unresolved');
+    assert.deepEqual(
+      summarizeTargets({
+        version: '0.18.29',
+        pin: 'vrel-00aa11bb22cc33dd',
+        rev: 'r',
+        commit: 'c0ffee',
+        issuedAt: '2026-12-02T00:00:00.000Z',
+        stage: 'production',
+        gatesPassed: 12,
+        gatesFailed: 0,
+        gates: null,
+        mcpSha256: null,
+        grant: null,
+        overall: 'degraded',
+        targets: [
+          { target: 'live-browser-peers', state: 'deployed', required: true },
+          { target: 'ipfs-gateway', state: 'refused', required: false },
+          { target: 'github-mirror', state: 'rolled-back', required: false },
+          { target: 'archive-tier', state: 'unresolved', required: false },
+        ],
+      }).degraded.map((d) => d.target).sort(),
+      ['archive-tier', 'github-mirror', 'ipfs-gateway'].sort(),
+    );
     assert.throws(() => parseReleaseLedger({ schema: 'other', releases: [] }), /ERR_LEDGER_SCHEMA/);
     assert.throws(
       () => parseReleaseLedger({ schema: 'verdant-ui/release-ledger/1', releases: [{ version: '1', pin: 'nope' }] }),

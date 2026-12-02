@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { startVerdantHost } from '../../scripts/verdant-host';
-import { judgeMirrorPublish } from '../../scripts/mirror-publish';
+import {
+  judgeMirrorPublish,
+  resolveDelegatedRoutingEndpoints,
+  resolveIpfsGatewayUrls,
+} from '../../scripts/mirror-publish';
 import { KERNEL_PIN_SPEC, createPrismIdentity, shardStch2KofN, signJournalBatch } from './stitchKernelCustody';
 
 async function createTempDistFixture(baseDir: string): Promise<string> {
@@ -282,5 +286,30 @@ describe('VerdantUI local host (npm run host), PR #565 MCP relay, & mirror-only 
     });
     assert.equal(badSemver.ok, false);
     assert.match(badSemver.verdict, /mirror requires semver/);
+  });
+
+  it('resolves multi-gateway IPFS probe configuration cleanly with explicit override isolation', () => {
+    const defaults = resolveIpfsGatewayUrls([], {});
+    assert.equal(defaults.explicit, false);
+    assert.ok(defaults.gateways.length >= 4);
+    assert.ok(defaults.gateways.includes('https://ipfs.filebase.io'));
+    assert.ok(resolveDelegatedRoutingEndpoints([], defaults.explicit, {}).includes('https://delegated-ipfs.dev'));
+
+    const cliMulti = resolveIpfsGatewayUrls(
+      ['--ipfs-gateway', 'https://a.example/,https://b.example', '--ipfs-gateways=https://b.example,https://c.example/'],
+      {},
+    );
+    assert.equal(cliMulti.explicit, true);
+    assert.deepEqual(cliMulti.gateways, ['https://a.example', 'https://b.example', 'https://c.example']);
+    assert.deepEqual(resolveDelegatedRoutingEndpoints([], cliMulti.explicit, {}), []);
+
+    const envMulti = resolveIpfsGatewayUrls([], { VERDANT_IPFS_GATEWAYS: 'https://env1.example/, https://env2.example' });
+    assert.equal(envMulti.explicit, true);
+    assert.deepEqual(envMulti.gateways, ['https://env1.example', 'https://env2.example']);
+
+    // Explicit empty flag fails closed to [] rather than silently falling back
+    const explicitEmpty = resolveIpfsGatewayUrls(['--ipfs-gateway='], {});
+    assert.equal(explicitEmpty.explicit, true);
+    assert.deepEqual(explicitEmpty.gateways, []);
   });
 });

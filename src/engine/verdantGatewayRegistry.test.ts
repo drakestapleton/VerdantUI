@@ -5,13 +5,17 @@ import { createPrismIdentity } from './stitchKernelCustody';
 import { createSignedEnvelopeV2 } from './verdantEnvelopeV2';
 import {
   DEFAULT_VERDANT_GATEWAYS,
+  extractHttpsGatewayUrlsFromProviders,
+  getTrustlessCidGateways,
   raceGatewaysForLatestBundle,
   raceGatewaysForNewestIpnsRecord,
+  raceGatewaysForVerifiedCid,
   type VerdantGatewayEntry,
 } from './verdantGatewayRegistry';
 import { VerdantIpnsMailboxClient } from './verdantIpnsMailbox';
 import { LIVE_BUNDLE_SCHEMA, type LiveBundleManifest } from './verdantLiveUpdater';
 import {
+  computeCidV1Raw,
   createEd25519IpnsKeypair,
   createSignedIpnsV2Record,
   encodeIdentityCidV1,
@@ -373,5 +377,92 @@ describe('verdantGatewayRegistry — multi-gateway parallel discovery & Codex ad
     assert.equal(res.probes.length, 2);
     assert.equal(res.freshest?.gatewayId, 'mirror-b');
     assert.equal(res.freshest?.rev, 'rev-new');
+  });
+
+  it('races multiple trustless gateways for CIDv1 raw blocks, rejects HTTP 521/525 and tampered bytes, and fails closed when zero verify', async () => {
+    const builtInTrustless = getTrustlessCidGateways(DEFAULT_VERDANT_GATEWAYS);
+    assert.ok(builtInTrustless.length >= 4);
+    assert.ok(builtInTrustless.includes('https://ipfs.filebase.io'));
+
+    const bytes = new TextEncoder().encode('verdant-cidv1-race-fixture');
+    const { cid } = await computeCidV1Raw(bytes);
+    const corrupted = new Uint8Array(bytes);
+    corrupted[3] ^= 0x01;
+
+    const race = await raceGatewaysForVerifiedCid(
+      cid,
+      [
+        'https://trustless-gateway.link',
+        'https://gw-tampered.example',
+        'https://gw-healthy.example',
+      ],
+      {
+        fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const headerKeys = Object.keys((init?.headers ?? {}) as Record<string, string>).map((k) =>
+            k.toLowerCase(),
+          );
+          assert.equal(headerKeys.includes('cache-control'), false);
+          const u = String(input);
+          if (u.startsWith('https://trustless-gateway.link/')) return new Response('down', { status: 521 });
+          if (u.startsWith('https://gw-tampered.example/')) return new Response(corrupted, { status: 200 });
+          return new Response(bytes, { status: 200 });
+        }) as typeof fetch,
+      },
+    );
+
+    assert.equal(race.ok, true);
+    assert.equal(race.verifiedCount, 1);
+    assert.equal(race.winner?.gatewayUrl, 'https://gw-healthy.example');
+    assert.deepEqual(race.winner?.bytes, bytes);
+    assert.equal(race.tamperedGateways.length, 1);
+    assert.equal(race.tamperedGateways[0].url, 'https://gw-tampered.example');
+    assert.equal(race.refusedGateways.length, 2);
+
+    // Planted negative control: zero verified gateways MUST return ok=false, winner=null
+    const noneValid = await raceGatewaysForVerifiedCid(
+      cid,
+      ['https://trustless-gateway.link', 'https://gw-tampered.example'],
+      {
+        fetchImpl: (async (input: RequestInfo | URL) =>
+          String(input).startsWith('https://trustless-gateway.link/')
+            ? new Response('ssl', { status: 525 })
+            : new Response(corrupted, { status: 200 })) as typeof fetch,
+      },
+    );
+    assert.equal(noneValid.ok, false);
+    assert.equal(noneValid.winner, null);
+    assert.equal(noneValid.verifiedCount, 0);
+    assert.equal(noneValid.tamperedGateways.length, 1);
+  });
+
+  it('extractHttpsGatewayUrlsFromProviders accepts public HTTPS HTTP-gateway multiaddrs and refuses loopback, RFC1918, plain HTTP, and bitswap-only peers', () => {
+    const urls = extractHttpsGatewayUrlsFromProviders([
+      {
+        Schema: 'peer',
+        ID: 'p-valid',
+        Addrs: ['/dns4/gw1.example/tcp/443/https', '/dns/gw2.example/tcp/8443/https'],
+        Protocols: ['transport-ipfs-gateway-http'],
+      },
+      {
+        Schema: 'peer',
+        ID: 'p-unsafe',
+        Addrs: [
+          '/dns4/localhost/tcp/443/https',
+          '/dns4/127.0.0.1/tcp/443/https',
+          '/dns4/10.0.0.5/tcp/443/https',
+          '/dns4/192.168.1.10/tcp/443/https',
+          '/dns4/172.16.0.2/tcp/443/https',
+          '/dns4/plain.example/tcp/80/http',
+        ],
+        Protocols: ['transport-ipfs-gateway-http'],
+      },
+      {
+        Schema: 'peer',
+        ID: 'p-bitswap-only',
+        Addrs: ['/dns4/bitswap.example/tcp/443/https'],
+        Protocols: ['transport-bitswap'],
+      },
+    ]);
+    assert.deepEqual(urls, ['https://gw1.example', 'https://gw2.example:8443']);
   });
 });

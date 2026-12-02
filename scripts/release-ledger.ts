@@ -79,15 +79,22 @@ interface StoredReceipts {
   readonly receipts?: readonly { readonly target: string; readonly ordinal: number; readonly state: string; readonly reason?: string }[];
 }
 
-/** The last state each target reached, in the order targets were first staged. */
+/** The last state each target reached, in the order targets were first staged (conflicting states at the highest ordinal fail closed to `unresolved`). */
 export function finalTargetStates(
   receipts: readonly { readonly target: string; readonly ordinal: number; readonly state: string; readonly reason?: string }[],
 ): LedgerTarget[] {
   const last = new Map<string, LedgerTarget & { ordinal: number }>();
   for (const r of receipts) {
     const prev = last.get(r.target);
-    if (!prev || r.ordinal >= prev.ordinal) {
+    if (!prev || r.ordinal > prev.ordinal) {
       last.set(r.target, { target: r.target, state: r.state, ordinal: r.ordinal, ...(r.reason ? { reason: r.reason } : {}) });
+    } else if (r.ordinal === prev.ordinal && prev.state !== r.state) {
+      last.set(r.target, {
+        target: r.target,
+        state: 'unresolved',
+        ordinal: r.ordinal,
+        reason: `conflicting target states at ordinal ${r.ordinal} (${prev.state} vs ${r.state})`,
+      });
     }
   }
   return [...last.values()].map(({ ordinal: _o, ...t }) => t);

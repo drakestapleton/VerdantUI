@@ -24,8 +24,12 @@ import {
   type LiveBundleManifest,
 } from './verdantLiveUpdater';
 import {
+  decodeCidV1Raw,
   deriveEd25519IpnsName,
+  fetchDelegatedProviders,
   verifyAndDecodeIpnsV2Record,
+  verifyCidV1RawBytes,
+  type DelegatedProviderRecord,
   type VerifiedIpnsV2Record,
 } from './verdantOpenTransport';
 
@@ -76,6 +80,30 @@ export interface IpnsGatewayRaceResult {
   readonly conflictingValues: readonly string[];
   readonly staleGateways: readonly { readonly url: string; readonly sequence: number }[];
   readonly refusedGateways: readonly { readonly url: string; readonly reason: string }[];
+}
+
+export interface CidGatewayFailure {
+  readonly url: string;
+  readonly reason: string;
+  readonly tampered?: boolean;
+}
+
+export interface CidGatewayRaceWinner {
+  readonly gatewayUrl: string;
+  readonly url: string;
+  readonly bytes: Uint8Array;
+  readonly latencyMs: number;
+  readonly confirmingGateways: readonly string[];
+}
+
+export interface CidGatewayRaceResult {
+  readonly ok: boolean;
+  readonly expectedCid: string;
+  readonly winner: CidGatewayRaceWinner | null;
+  readonly verifiedCount: number;
+  readonly probedGateways: readonly string[];
+  readonly tamperedGateways: readonly CidGatewayFailure[];
+  readonly refusedGateways: readonly CidGatewayFailure[];
 }
 
 const GATEWAYS_STORAGE_KEY = 'verdant-ui:gateways:v1';
@@ -131,6 +159,13 @@ export const DEFAULT_VERDANT_GATEWAYS: readonly VerdantGatewayEntry[] = Object.f
     id: 'dweb-link',
     label: 'Public Gateway (dweb.link)',
     url: 'https://dweb.link',
+    kind: 'trustless-gateway',
+    builtIn: true,
+  },
+  {
+    id: 'filebase-ipfs',
+    label: 'Public Gateway (ipfs.filebase.io)',
+    url: 'https://ipfs.filebase.io',
     kind: 'trustless-gateway',
     builtIn: true,
   },
@@ -246,6 +281,102 @@ export function getDiscoveryIpnsGateways(
         g.kind === 'delegated-routing' || g.kind === 'trustless-gateway',
     )
     .map((g) => ({ url: g.url, kind: g.kind }));
+}
+
+/**
+ * Returns deduplicated base URLs for all configured Trustless Gateways eligible for
+ * cryptographic CIDv1 raw-block verification.
+ */
+export function getTrustlessCidGateways(
+  entries: readonly VerdantGatewayEntry[] = loadGatewayEntries(),
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const g of entries) {
+    if (g.kind !== 'trustless-gateway') continue;
+    const base = g.url.trim().replace(/\/+$/, '');
+    if (!base || seen.has(base)) continue;
+    seen.add(base);
+    out.push(base);
+  }
+  return out;
+}
+
+/**
+ * Returns deduplicated base URLs for all configured Delegated Routing V1 endpoints.
+ */
+export function getDelegatedRoutingEndpoints(
+  entries: readonly VerdantGatewayEntry[] = loadGatewayEntries(),
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const g of entries) {
+    if (g.kind !== 'delegated-routing') continue;
+    const base = g.url.trim().replace(/\/+$/, '');
+    if (!base || seen.has(base)) continue;
+    seen.add(base);
+    out.push(base);
+  }
+  return out;
+}
+
+function isPrivateOrLoopbackHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host === '::1') {
+    return true;
+  }
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || host === '0.0.0.0') {
+    return true;
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (/^(?:fe80|fc|fd)[0-9a-f]*:/i.test(host) || host.startsWith('::ffff:')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts public HTTPS Trustless Gateway URLs from Delegated Routing V1 provider records
+ * advertising `transport-ipfs-gateway-http`, refusing loopback/private addresses.
+ */
+export function extractHttpsGatewayUrlsFromProviders(
+  providers: readonly DelegatedProviderRecord[],
+  maxUrls = 4,
+): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const prov of providers) {
+    if (!Array.isArray(prov?.Protocols) || !prov.Protocols.includes('transport-ipfs-gateway-http')) continue;
+    if (!Array.isArray(prov.Addrs)) continue;
+    for (const addr of prov.Addrs) {
+      if (typeof addr !== 'string') continue;
+      // Match standard multiaddrs: /dns4/<host>/tcp/<port>/https, /dns/<host>/tcp/<port>/https, /dns4/<host>/https
+      const m = /^\/(?:dns|dns4|dns6|dnsaddr)\/([^/]+)(?:\/tcp\/(\d+))?\/https(?:\/|$)/i.exec(addr.trim());
+      if (!m) continue;
+      const host = m[1];
+      const port = m[2];
+      if (!host || isPrivateOrLoopbackHost(host)) continue;
+      const portNum = port ? Number(port) : 443;
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) continue;
+      const candidate = portNum === 443 ? `https://${host}` : `https://${host}:${portNum}`;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol !== 'https:' || isPrivateOrLoopbackHost(parsed.hostname)) continue;
+        const normalized = parsed.origin;
+        if (seen.has(normalized)) continue;
+        seen.add(normalized);
+        out.push(normalized);
+        if (out.length >= maxUrls) return out;
+      } catch {
+        // Ignore malformed multiaddr host
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -513,6 +644,202 @@ export async function raceGatewaysForNewestIpnsRecord(
     conflictAtHighestSequence: false,
     conflictingValues: [],
     staleGateways,
+    refusedGateways,
+  };
+}
+
+/**
+ * Races ALL provided Trustless Gateways (and optional Delegated Routing V1 HTTP gateway providers)
+ * concurrently for a CIDv1 raw block (`GET /ipfs/<cid>?format=raw`), treating EVERY gateway as
+ * untrusted:
+ *   - Fails closed immediately if `expectedCid` is not a valid CIDv1 raw+sha2-256 CID.
+ *   - Discards HTTP errors (including Cloudflare 521/525/526), network failures, and timeouts.
+ *   - Cryptographically verifies every HTTP 200 payload via `verifyCidV1RawBytes(expectedCid, bytes)`.
+ *   - Records any gateway serving tampered/mismatched bytes in both `tamperedGateways` and `refusedGateways`.
+ *   - Reports `ok: true` iff at least one gateway returns cryptographically verified bytes; fails
+ *     closed (`ok: false`, `winner: null`) when zero gateways verify the CID.
+ */
+export async function raceGatewaysForVerifiedCid(
+  expectedCid: string,
+  gateways: readonly string[],
+  options?: {
+    readonly delegatedRoutingEndpoints?: readonly string[];
+    readonly fetchImpl?: typeof fetch;
+    readonly timeoutMs?: number;
+    readonly maxDiscoveredGateways?: number;
+  },
+): Promise<CidGatewayRaceResult> {
+  const cleanCid = typeof expectedCid === 'string' ? expectedCid.trim() : '';
+  try {
+    decodeCidV1Raw(cleanCid);
+  } catch (err) {
+    return {
+      ok: false,
+      expectedCid: cleanCid,
+      winner: null,
+      verifiedCount: 0,
+      probedGateways: [],
+      tamperedGateways: [],
+      refusedGateways: [
+        {
+          url: 'cid',
+          reason: err instanceof Error ? err.message : 'invalid CIDv1',
+        },
+      ],
+    };
+  }
+
+  const fetchImpl = options?.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const timeoutMs = Math.max(100, options?.timeoutMs ?? 8_000);
+  const maxDiscoveredGateways = Math.max(0, options?.maxDiscoveredGateways ?? 4);
+
+  const probedGateways: string[] = [];
+  const probedSet = new Set<string>();
+  const refusedGateways: CidGatewayFailure[] = [];
+  const tamperedGateways: CidGatewayFailure[] = [];
+  const validCandidates: Array<{
+    readonly gatewayUrl: string;
+    readonly url: string;
+    readonly bytes: Uint8Array;
+    readonly latencyMs: number;
+  }> = [];
+
+  const probeOneGateway = async (rawGateway: string): Promise<void> => {
+    const trimmed = rawGateway.trim().replace(/\/+$/, '');
+    if (!trimmed) return;
+    let base: string;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        refusedGateways.push({ url: trimmed, reason: `unsupported protocol "${parsed.protocol}"` });
+        return;
+      }
+      base = trimmed;
+    } catch {
+      refusedGateways.push({ url: trimmed, reason: 'invalid gateway URL' });
+      return;
+    }
+    if (probedSet.has(base)) return;
+    probedSet.add(base);
+    probedGateways.push(base);
+
+    const endpoint = `${base}/ipfs/${encodeURIComponent(cleanCid)}?format=raw`;
+    const t0 = performance.now();
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetchImpl(endpoint, {
+        headers: { Accept: 'application/vnd.ipld.raw' },
+        cache: 'no-store',
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
+      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      if (!res.ok) {
+        refusedGateways.push({ url: base, reason: `HTTP ${res.status}` });
+        return;
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const valid = await verifyCidV1RawBytes(cleanCid, bytes);
+      if (!valid) {
+        const failure: CidGatewayFailure = {
+          url: base,
+          reason: 'CIDv1 SHA-256 verification failed',
+          tampered: true,
+        };
+        tamperedGateways.push(failure);
+        refusedGateways.push(failure);
+        return;
+      }
+      validCandidates.push({
+        gatewayUrl: base,
+        url: endpoint,
+        bytes,
+        latencyMs,
+      });
+    } catch (err) {
+      refusedGateways.push({
+        url: base,
+        reason: err instanceof Error ? err.message : 'fetch failed',
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const discoverAndProbeFromRouting = async (): Promise<void> => {
+    const routingBases = Array.from(
+      new Set((options?.delegatedRoutingEndpoints ?? []).map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean)),
+    );
+    if (routingBases.length === 0 || maxDiscoveredGateways === 0) return;
+
+    const discovered = new Set<string>();
+    await Promise.all(
+      routingBases.map(async (routingBase) => {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 4_000)) : null;
+        try {
+          const routingFetch: typeof fetch = (input, init) =>
+            fetchImpl(input, {
+              ...init,
+              ...(ctrl ? { signal: ctrl.signal } : {}),
+            });
+          const providers = await fetchDelegatedProviders(routingBase, cleanCid, routingFetch);
+          for (const url of extractHttpsGatewayUrlsFromProviders(providers, maxDiscoveredGateways)) {
+            if (!probedSet.has(url) && discovered.size < maxDiscoveredGateways) {
+              discovered.add(url);
+            }
+          }
+        } catch {
+          // Delegated routing discovery is best-effort supplemental discovery;
+          // configured trustless gateways are probed independently.
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }),
+    );
+
+    if (discovered.size > 0) {
+      await Promise.all([...discovered].map((gw) => probeOneGateway(gw)));
+    }
+  };
+
+  await Promise.all([
+    Promise.all(gateways.map((gw) => probeOneGateway(gw))),
+    discoverAndProbeFromRouting(),
+  ]);
+
+  if (validCandidates.length === 0) {
+    return {
+      ok: false,
+      expectedCid: cleanCid,
+      winner: null,
+      verifiedCount: 0,
+      probedGateways,
+      tamperedGateways,
+      refusedGateways,
+    };
+  }
+
+  validCandidates.sort((a, b) => {
+    if (a.latencyMs !== b.latencyMs) return a.latencyMs - b.latencyMs;
+    return a.gatewayUrl.localeCompare(b.gatewayUrl);
+  });
+  const chosen = validCandidates[0];
+  const confirmingGateways = Array.from(new Set(validCandidates.map((c) => c.gatewayUrl)));
+
+  return {
+    ok: true,
+    expectedCid: cleanCid,
+    winner: {
+      gatewayUrl: chosen.gatewayUrl,
+      url: chosen.url,
+      bytes: chosen.bytes,
+      latencyMs: chosen.latencyMs,
+      confirmingGateways,
+    },
+    verifiedCount: confirmingGateways.length,
+    probedGateways,
+    tamperedGateways,
     refusedGateways,
   };
 }

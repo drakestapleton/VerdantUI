@@ -150,7 +150,14 @@ export function summarizeTargets(entry: LedgerEntry): {
 } {
   if (!entry.targets) return { live: [], degraded: [], pending: true };
   const live = entry.targets.filter((t) => t.state === 'verified' || t.state === 'deployed').map((t) => t.target);
-  const degraded = entry.targets.filter((t) => t.state === 'failed' || t.state === 'halted');
+  const degraded = entry.targets.filter(
+    (t) =>
+      t.state === 'failed' ||
+      t.state === 'halted' ||
+      t.state === 'refused' ||
+      t.state === 'rolled-back' ||
+      t.state === 'unresolved',
+  );
   return { live, degraded, pending: false };
 }
 
