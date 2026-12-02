@@ -3,32 +3,32 @@
   "starter": null,
   "status": {
     "checked": {
-      "source": "blake3:4954ed0314fe5c4c306d713856fdc926371ab681df599ca754b2db701aaadae6",
-      "at": "2026-12-01T00:13:47.539Z",
+      "source": "blake3:4943906a180179e5f60d2d9e88805aa410843241cfaca755f456e7aca1476366",
+      "at": "2026-12-02T23:31:45.048Z",
       "where": "wasm",
-      "ms": 266,
-      "semanticId": "sha256:7fb278b4f54a3b6554d3d86c35aafba55edc9fdec7801c6edd2fc16632682f26"
+      "ms": 136,
+      "semanticId": "sha256:8d1ab7674b9d17d4b8cbb35bc4506f1d8ca043456efc363753c820e9da143e83"
     },
     "proved": {
-      "source": "blake3:4954ed0314fe5c4c306d713856fdc926371ab681df599ca754b2db701aaadae6",
-      "at": "2026-12-01T00:13:52.034Z",
+      "source": "blake3:4943906a180179e5f60d2d9e88805aa410843241cfaca755f456e7aca1476366",
+      "at": "2026-12-02T23:31:47.018Z",
       "where": "kernel",
-      "seconds": 1,
-      "semanticId": "sha256:7fb278b4f54a3b6554d3d86c35aafba55edc9fdec7801c6edd2fc16632682f26"
+      "seconds": 0.4,
+      "semanticId": "sha256:8d1ab7674b9d17d4b8cbb35bc4506f1d8ca043456efc363753c820e9da143e83"
     },
-    "holo": "/home/alex/Desktop/VerdantUI/app/.prism/build/verdant-ui.holo",
+    "holo": "/Users/drakestapleton/.gemini/antigravity-cli/worktrees/3a7c413e-45b8-47be-9d49-93a321066450/swarm-observer-lang-route-61e5415e/app/.prism/build/verdant-ui.holo",
     "built": {
-      "source": "blake3:4954ed0314fe5c4c306d713856fdc926371ab681df599ca754b2db701aaadae6",
+      "source": "blake3:4943906a180179e5f60d2d9e88805aa410843241cfaca755f456e7aca1476366",
       "page": null,
       "pageKind": "generated",
-      "path": "/home/alex/Desktop/VerdantUI/app/.prism/build/verdant-ui.holo",
-      "site": "/home/alex/Desktop/VerdantUI/app/.prism/site",
-      "address": "blake3:7fdb021c12ddba6082f8e8bcb901fe1d4104d09bb44ba80a52bd5c1de4d0801f",
-      "semanticId": "sha256:7fb278b4f54a3b6554d3d86c35aafba55edc9fdec7801c6edd2fc16632682f26",
-      "at": "2026-12-01T00:14:41.173Z",
-      "seconds": 10.2,
-      "passed": 83,
-      "total": 83,
+      "path": "/Users/drakestapleton/.gemini/antigravity-cli/worktrees/3a7c413e-45b8-47be-9d49-93a321066450/swarm-observer-lang-route-61e5415e/app/.prism/build/verdant-ui.holo",
+      "site": "/Users/drakestapleton/.gemini/antigravity-cli/worktrees/3a7c413e-45b8-47be-9d49-93a321066450/swarm-observer-lang-route-61e5415e/app/.prism/site",
+      "address": "blake3:af83b03284f0c49f71462cb9a1d1f6c19375ac676dc33a0e01100f6ecce3348d",
+      "semanticId": "sha256:8d1ab7674b9d17d4b8cbb35bc4506f1d8ca043456efc363753c820e9da143e83",
+      "at": "2026-12-02T23:31:52.186Z",
+      "seconds": 5.4,
+      "passed": 87,
+      "total": 87,
       "builder": "evaluator-guest",
       "carries": {
         "snapshot": true,
@@ -37,10 +37,10 @@
       }
     },
     "lastBuild": {
-      "source": "blake3:4954ed0314fe5c4c306d713856fdc926371ab681df599ca754b2db701aaadae6",
+      "source": "blake3:4943906a180179e5f60d2d9e88805aa410843241cfaca755f456e7aca1476366",
       "result": {
         "ok": true,
-        "address": "blake3:7fdb021c12ddba6082f8e8bcb901fe1d4104d09bb44ba80a52bd5c1de4d0801f"
+        "address": "blake3:af83b03284f0c49f71462cb9a1d1f6c19375ac676dc33a0e01100f6ecce3348d"
       }
     }
   }

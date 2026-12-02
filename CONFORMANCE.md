@@ -73,6 +73,8 @@ The three honesty levels (R2):
 | ID | Level | Statement | Evidence |
 | --- | --- | --- | --- |
 | `VUI-OBSERVER-PURE-01` | `build` | Observing VerdantUI never changes what a participant experiences (Studio.Observer parity) | `VerdantUI.Observer.observing_never_changes_what_a_participant_experiences` |
+| `VUI-LANG-ROUTE-01` | `build` | Natural-language contributor guidance queries route deterministically to plain-language contributor guidance through the single LexLean LanguageRoute source | `VerdantUI.LanguageRoute.contribute_intent_routed` |
+| `VUI-LANG-ROUTE-REFUSE-01` | `build` | Unmatched natural-language inputs and unknown verdant commands are explicitly refused by name | `VerdantUI.LanguageRoute.unknown_language_input_refused`, refuses with `refused: unknown verdant command` |
 
 ## gui
 

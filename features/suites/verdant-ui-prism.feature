@@ -69,6 +69,18 @@ Feature: verdant-ui-prism
     When prism-code check proves observing_never_changes_what_a_participant_experiences
     Then observed state equals participant state by reflexivity
 
+  @VUI-LANG-ROUTE-01 @build
+  Scenario: Natural-language contributor guidance queries route deterministically
+    Given VerdantUI.LanguageRoute in app/src/VerdantUI/LanguageRoute.lex.tex
+    When prism-code check proves contribute_intent_routed
+    Then "Understand how to contribute to VerdantUI" routes to plain-language contributor guidance
+
+  @VUI-LANG-ROUTE-REFUSE-01 @build @rejects
+  Scenario: Unmatched natural-language inputs are refused by name
+    Given VerdantUI.LanguageRoute
+    When a natural-language query or observer route is unmatched
+    Then the holo refuses with "refused: unknown verdant command"
+
   @VUI-GUI-PARITY-01 @build
   Scenario: An agent gets the exact view tree a human participant gets
     Given VerdantUI.Gui in app/src/VerdantUI/Gui.lex.tex

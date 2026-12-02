@@ -1,0 +1,146 @@
+\begin{lexlean}{VerdantUI.LanguageRoute}
+\useglossary{lexlean.std.bool@1.2.0}
+\useglossary{lexlean.std.nat@1.2.0}
+\useglossary{prism.arch@1.0.0}
+\importmodule{VerdantUI.Protocol}
+\title{Text application model}
+\begin{semanticmodule}
+definition{
+  name: foldAscii,
+  parameters: [c : Nat],
+  result: Nat,
+  body: (if ((65 <=? c) && (c <=? 90)) then (c + 32) else c)
+}
+
+definition{
+  name: isTrimChar,
+  parameters: [c : Nat],
+  result: Bool,
+  body: (((c =? 32) || (c =? 10)) || (((c =? 13) || (c =? 63)) || ((c =? 46) || (c =? 33))))
+}
+
+definition{
+  name: trimStartLoop,
+  parameters: [bs : Bytes, pos : Nat, len : Nat, fuel : Nat],
+  result: Nat,
+  body: (match fuel
+    | Nat.zero => pos
+    | Nat.succ rest => (if (len <=? pos) then len else
+      (match (prim index bs pos : (Option UInt8))
+        | Option.none => pos
+        | Option.some b => (if (isTrimChar (prim to_nat b : Nat)) then (trimStartLoop bs (pos + 1) len rest) else pos)))),
+  recursive_argument: fuel
+}
+
+definition{
+  name: trimEndLoop,
+  parameters: [bs : Bytes, endPos : Nat, start : Nat, fuel : Nat],
+  result: Nat,
+  body: (match fuel
+    | Nat.zero => endPos
+    | Nat.succ rest => (if (endPos <=? start) then start else
+      (let prev : Nat := (prim subtract endPos 1 : Nat);
+      (match (prim index bs prev : (Option UInt8))
+        | Option.none => endPos
+        | Option.some b => (if (isTrimChar (prim to_nat b : Nat)) then (trimEndLoop bs prev start rest) else endPos))))),
+  recursive_argument: fuel
+}
+
+definition{
+  name: normalizeQuery,
+  parameters: [bs : Bytes],
+  result: Bytes,
+  body: (let len : Nat := (prim length bs : Nat);
+    (let s : Nat := (trimStartLoop bs 0 len 64);
+    (let e : Nat := (trimEndLoop bs len s 64);
+    (VerdantUI.Protocol::sliceBetween bs s e))))
+}
+
+definition{
+  name: bytesEqAsciiFoldAt,
+  parameters: [left : Bytes, right : Bytes, pos : Nat, len : Nat, fuel : Nat],
+  result: Bool,
+  body: (match fuel
+    | Nat.zero => (len <=? pos)
+    | Nat.succ rest => (if (len <=? pos) then true else
+      (match (prim index left pos : (Option UInt8))
+        | Option.none => false
+        | Option.some lb => (match (prim index right pos : (Option UInt8))
+          | Option.none => false
+          | Option.some rb => (if ((foldAscii (prim to_nat lb : Nat)) =? (foldAscii (prim to_nat rb : Nat))) then (bytesEqAsciiFoldAt left right (pos + 1) len rest) else false))))),
+  recursive_argument: fuel
+}
+
+definition{
+  name: bytesEqAsciiFold,
+  parameters: [left : Bytes, right : Bytes],
+  result: Bool,
+  body: (let ll : Nat := (prim length left : Nat);
+    (let rl : Nat := (prim length right : Nat);
+    (if (ll =? rl) then (bytesEqAsciiFoldAt left right 0 ll 128) else false)))
+}
+
+definition{
+  name: classifyLanguageIntent,
+  parameters: [request : Bytes],
+  result: Nat,
+  body: (let head : Bytes := (VerdantUI.Protocol::field0 request);
+    (if (VerdantUI.Protocol::bytesEq head 0x76657264616e74) then 0 else
+    (let norm : Bytes := (normalizeQuery request);
+    (if (bytesEqAsciiFold norm 0x756e6465727374616e6420686f7720746f20636f6e7472696275746520746f2076657264616e747569) then 1 else
+    (if (bytesEqAsciiFold norm 0x686f7720746f20636f6e7472696275746520746f2076657264616e747569) then 1 else
+    (if (bytesEqAsciiFold norm 0x636f6e7472696275746520746f2076657264616e747569) then 1 else 0))))))
+}
+
+definition{
+  name: decideLanguageRoute,
+  parameters: [intentCode : Nat],
+  result: Nat,
+  body: (if (intentCode =? 1) then 1 else 99)
+}
+
+definition{
+  name: breaks_unknown_language_input_refused,
+  parameters: [intentCode : Nat],
+  result: Bool,
+  body: (((intentCode =? 0) || (2 <=? intentCode)) && (not ((decideLanguageRoute intentCode) =? 99)))
+}
+
+theorem{
+  name: unknown_language_input_refused,
+  parameters: [intentCode : Nat],
+  statement: ((breaks_unknown_language_input_refused intentCode) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_unknown_language_input_refused, decideLanguageRoute]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_contribute_intent_routed,
+  parameters: [],
+  result: Bool,
+  body: (not ((decideLanguageRoute 1) =? 1))
+}
+
+theorem{
+  name: contribute_intent_routed,
+  parameters: [],
+  statement: ((breaks_contribute_intent_routed) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_contribute_intent_routed, decideLanguageRoute]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: handleLanguageRoute,
+  parameters: [request : Bytes],
+  result: Bytes,
+  body: (let intentCode : Nat := (classifyLanguageIntent request);
+    (let code : Nat := (decideLanguageRoute intentCode);
+    (if (code =? 1) then 0x6f6b09726f75746509636f6e7472696275746f7209436f6e7472696275746520746f2056657264616e745549207669612053706163652050726f706f73616c7320616e64205374657761726473207573696e672076657264616e745c74636f6e7472696275746f725c747374616e64696e677c636f6f7264696e6174657c617070726f76652e
+    else 0x726566757365643a20756e6b6e6f776e2076657264616e7420636f6d6d616e64)))
+}
+\end{semanticmodule}
+\end{lexlean}

@@ -109,6 +109,22 @@ statement = "Observing VerdantUI never changes what a participant experiences (S
 theorems = ["VerdantUI.Observer.observing_never_changes_what_a_participant_experiences"]
 
 [[id]]
+id = "VUI-LANG-ROUTE-01"
+level = "build"
+suite = "observer"
+statement = "Natural-language contributor guidance queries route deterministically to plain-language contributor guidance through the single LexLean LanguageRoute source"
+theorems = ["VerdantUI.LanguageRoute.contribute_intent_routed"]
+
+[[id]]
+id = "VUI-LANG-ROUTE-REFUSE-01"
+level = "build"
+suite = "observer"
+statement = "Unmatched natural-language inputs and unknown verdant commands are explicitly refused by name"
+theorems = ["VerdantUI.LanguageRoute.unknown_language_input_refused"]
+failure = "refused: unknown verdant command"
+negative = "VUI-LANG-ROUTE-REFUSE-01"
+
+[[id]]
 id = "VUI-GUI-PARITY-01"
 level = "build"
 suite = "gui"

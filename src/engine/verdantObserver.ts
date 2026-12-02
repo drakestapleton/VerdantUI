@@ -40,8 +40,13 @@ export type ModelReadinessStatus =
   | 'ready-demand-cache'
   | 'quota-constrained';
 
+export type ObserverObservedBackend = 'wasm-relaxed-vnni' | 'wasm-simd128' | 'scalar-js';
+
 export interface ObserverHostEnvelope {
   readonly simdTierLabel: string;
+  readonly simdCapabilityLabel: string;
+  readonly observedBackend: ObserverObservedBackend;
+  readonly observedWasmCalls: number;
   readonly workerThreads: number;
   readonly sharedMemoryEnabled: boolean;
   readonly wasmBudgetBytes: number;
@@ -117,6 +122,7 @@ export interface ObserverRuntimeInput {
   readonly weightResidencyPolicy: WeightResidencyPolicy;
   readonly opfsStorage: OpfsQuotaSnapshot;
   readonly backingBandwidthMBs?: number;
+  readonly observedWasmCalls?: number;
 }
 
 export function buildGeometrySpecForCatalogModel(model: CatalogModel): ModelGeometrySpec {
@@ -342,8 +348,22 @@ export function observeCatalogScaling(
   const opfsQuotaBytes = input.opfsStorage.quotaBytes;
   const opfsAvailableBytes = opfsQuotaBytes > 0 ? Math.max(0, opfsQuotaBytes - opfsUsedBytes) : 0;
 
+  const observedWasmCalls = Math.max(0, Math.floor(input.observedWasmCalls ?? 0));
+  const simdCapabilityLabel = formatSimdLabel(env);
+  const observedBackend: ObserverObservedBackend =
+    observedWasmCalls > 0
+      ? env.simdTier === 'relaxed-vnni'
+        ? 'wasm-relaxed-vnni'
+        : env.simdTier === 'simd128-int8' || env.simdTier === 'simd128-f32'
+          ? 'wasm-simd128'
+          : 'scalar-js'
+      : 'scalar-js';
+
   const envelope: ObserverHostEnvelope = {
-    simdTierLabel: formatSimdLabel(env),
+    simdTierLabel: observedWasmCalls > 0 ? simdCapabilityLabel : 'Scalar JS',
+    simdCapabilityLabel,
+    observedBackend,
+    observedWasmCalls,
     workerThreads: env.effectiveWorkers,
     sharedMemoryEnabled: env.sharedMemorySupported,
     wasmBudgetBytes: env.memoryBudgetBytes,

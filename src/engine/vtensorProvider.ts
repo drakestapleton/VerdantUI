@@ -424,9 +424,18 @@ export interface CompiledVTensorGraph {
   readonly admittedAt: number;
 }
 
+export type ObservedExecutionBackend =
+  | 'wasm-relaxed-vnni'
+  | 'wasm-simd128'
+  | 'scalar-js'
+  | 'unexecuted';
+
 export interface OpExecutionMetric {
   readonly op: GgmlOp;
   readonly calls: number;
+  readonly wasmCalls: number;
+  readonly jsFallbackCalls: number;
+  readonly observedBackend: ObservedExecutionBackend;
   readonly totalMs: number;
   readonly substrate:
     | 'Verdant Tensor (Relaxed VNNI)'
@@ -455,6 +464,11 @@ export interface VTensorTelemetrySnapshot {
   readonly verdantVersion: string;
   readonly llamaCppPinnedCommit: string;
   readonly kernelAcceleration: KernelAccelerationLabel;
+  readonly wasmCapable: boolean;
+  readonly relaxedSimdActive: boolean;
+  readonly wasmCalls: number;
+  readonly jsFallbackCalls: number;
+  readonly observedBackend: ObservedExecutionBackend;
   readonly wasmModuleBytes: number;
   readonly compiledGraphReuses: number;
   readonly totalGraphRuns: number;
@@ -488,6 +502,7 @@ export interface VTensorTelemetrySnapshot {
 export class VTensorBackendRegistry {
   private readonly buffers = new Map<string, VTensorBuffer>();
   private readonly opStats = new Map<GgmlOp, { calls: number; totalMs: number }>();
+  private readonly opBackendStats = new Map<GgmlOp, { wasmCalls: number; jsFallbackCalls: number }>();
   private readonly wasmArena: VerdantWasmArena | null;
   private vramKvTelemetryProvider: (() => VramKvTelemetry) | null = null;
   private vramWeightTelemetryProvider: (() => VramWeightPagerTelemetry) | null = null;
@@ -499,6 +514,8 @@ export class VTensorBackendRegistry {
   private cachedEnvProfile: EnvironmentProfile | null = null;
   private totalGraphRuns = 0;
   private totalOpsExecuted = 0;
+  private totalWasmCalls = 0;
+  private totalJsFallbackCalls = 0;
   private compiledGraphReuses = 0;
   private nextCompiledGraphId = 1;
   private lastGraphTrace: GraphNodeTrace[] = [];
@@ -862,11 +879,34 @@ export class VTensorBackendRegistry {
 
   resetMetrics(): void {
     this.opStats.clear();
+    this.opBackendStats.clear();
     this.totalGraphRuns = 0;
     this.totalOpsExecuted = 0;
+    this.totalWasmCalls = 0;
+    this.totalJsFallbackCalls = 0;
     this.compiledGraphReuses = 0;
     this.lastGraphTrace = [];
     this.lastGraphNodeCount = 0;
+  }
+
+  private recordWasmDispatch(op: GgmlOp): void {
+    this.totalWasmCalls += 1;
+    const prev = this.opBackendStats.get(op);
+    if (prev) {
+      prev.wasmCalls += 1;
+    } else {
+      this.opBackendStats.set(op, { wasmCalls: 1, jsFallbackCalls: 0 });
+    }
+  }
+
+  private recordJsDispatch(op: GgmlOp): void {
+    this.totalJsFallbackCalls += 1;
+    const prev = this.opBackendStats.get(op);
+    if (prev) {
+      prev.jsFallbackCalls += 1;
+    } else {
+      this.opBackendStats.set(op, { wasmCalls: 0, jsFallbackCalls: 1 });
+    }
   }
 
   /** Helper node constructors binding GGML graph ops directly to Verdant Tensor / WASM SIMD kernels. */
@@ -893,6 +933,7 @@ export class VTensorBackendRegistry {
           out.buffer.f32View(out),
           0,
         );
+        this.recordJsDispatch(GgmlOp.GET_ROWS);
       },
     };
   }
@@ -920,6 +961,7 @@ export class VTensorBackendRegistry {
       execute: () => {
         if (useWasm && arena) {
           arena.kernels.rms_norm_f32(xPtr, wPtr, oPtr, n, eps);
+          this.recordWasmDispatch(GgmlOp.RMS_NORM);
         } else {
           verdantRmsNorm(
             x.buffer.f32View(x),
@@ -928,6 +970,7 @@ export class VTensorBackendRegistry {
             n,
             eps,
           );
+          this.recordJsDispatch(GgmlOp.RMS_NORM);
         }
       },
     };
@@ -960,6 +1003,7 @@ export class VTensorBackendRegistry {
       execute: () => {
         if (useWasm && arena) {
           arena.mulMat(weight.type, wPtr, xPtr, oPtr, cols, rows);
+          this.recordWasmDispatch(GgmlOp.MUL_MAT);
         } else {
           verdantMulMat(
             weight.buffer.rawBytes(),
@@ -970,6 +1014,7 @@ export class VTensorBackendRegistry {
             x.buffer.f32View(x),
             out.buffer.f32View(out),
           );
+          this.recordJsDispatch(GgmlOp.MUL_MAT);
         }
       },
     };
@@ -998,6 +1043,7 @@ export class VTensorBackendRegistry {
       execute: () => {
         if (useWasm && arena) {
           arena.quantizeActivation(xPtr, qPtr, cols);
+          this.recordWasmDispatch(GgmlOp.CPY);
         }
       },
     };
@@ -1046,6 +1092,7 @@ export class VTensorBackendRegistry {
           } else {
             arena.mulMat(weight.type, wPtr, xPtr, oPtr, cols, rows);
           }
+          this.recordWasmDispatch(GgmlOp.MUL_MAT);
         } else {
           verdantMulMat(
             weight.buffer.rawBytes(),
@@ -1056,6 +1103,7 @@ export class VTensorBackendRegistry {
             f32Act.buffer.f32View(f32Act),
             out.buffer.f32View(out),
           );
+          this.recordJsDispatch(GgmlOp.MUL_MAT);
         }
       },
     };
@@ -1083,6 +1131,7 @@ export class VTensorBackendRegistry {
       execute: () => {
         if (useWasm && arena) {
           arena.quantizeActivationQ8K(xPtr, qPtr, cols);
+          this.recordWasmDispatch(GgmlOp.CPY);
         }
       },
     };
@@ -1130,6 +1179,7 @@ export class VTensorBackendRegistry {
           } else {
             arena.mulMat(weight.type, wPtr, xPtr, oPtr, cols, rows);
           }
+          this.recordWasmDispatch(GgmlOp.MUL_MAT);
         } else {
           verdantMulMat(
             weight.buffer.rawBytes(),
@@ -1140,6 +1190,7 @@ export class VTensorBackendRegistry {
             f32Act.buffer.f32View(f32Act),
             out.buffer.f32View(out),
           );
+          this.recordJsDispatch(GgmlOp.MUL_MAT);
         }
       },
     };
@@ -1162,6 +1213,7 @@ export class VTensorBackendRegistry {
       srcType: 'F32',
       execute: () => {
         verdantRope(vec.buffer.f32View(vec), nHeads, headDim, ropeDim, pos, freqBase, neox);
+        this.recordJsDispatch(GgmlOp.ROPE);
       },
     };
   }
@@ -1185,6 +1237,7 @@ export class VTensorBackendRegistry {
         const s = src.buffer.f32View(src);
         const offset = (layerIndex * maxSeqLen + pos) * kvDim;
         dst.set(s, offset);
+        this.recordJsDispatch(GgmlOp.SET_ROWS);
       },
     };
   }
@@ -1220,6 +1273,7 @@ export class VTensorBackendRegistry {
           seqLen,
           kvLayerOffset,
         );
+        this.recordJsDispatch(GgmlOp.FLASH_ATTN_EXT);
       },
     };
   }
@@ -1245,6 +1299,7 @@ export class VTensorBackendRegistry {
       execute: () => {
         if (useWasm && arena) {
           arena.kernels.swiglu_f32(gPtr, uPtr, oPtr, n);
+          this.recordWasmDispatch(GgmlOp.SWIGLU);
         } else {
           verdantSwiGlu(
             gate.buffer.f32View(gate),
@@ -1252,6 +1307,7 @@ export class VTensorBackendRegistry {
             out.buffer.f32View(out),
             n,
           );
+          this.recordJsDispatch(GgmlOp.SWIGLU);
         }
       },
     };
@@ -1273,8 +1329,10 @@ export class VTensorBackendRegistry {
       execute: () => {
         if (useWasm && arena) {
           arena.kernels.add_f32(aPtr, bPtr, oPtr, n);
+          this.recordWasmDispatch(GgmlOp.ADD);
         } else {
           verdantAdd(a.buffer.f32View(a), b.buffer.f32View(b), out.buffer.f32View(out), n);
+          this.recordJsDispatch(GgmlOp.ADD);
         }
       },
     };
@@ -1289,29 +1347,61 @@ export class VTensorBackendRegistry {
       srcType: 'F32',
       execute: () => {
         verdantMul(a.buffer.f32View(a), b.buffer.f32View(b), out.buffer.f32View(out), n);
+        this.recordJsDispatch(GgmlOp.MUL);
       },
     };
   }
 
   getTelemetry(): VTensorTelemetrySnapshot {
-    const substrate = this.wasmArena
-      ? this.wasmArena.relaxedSimdActive
-        ? 'Verdant Tensor (Relaxed VNNI)'
-        : 'Verdant Tensor (WASM SIMD128)'
-      : 'Verdant Tensor';
-    const kernelAcceleration: KernelAccelerationLabel = this.wasmArena
-      ? this.wasmArena.relaxedSimdActive
+    const wasmCapable = this.wasmArena !== null;
+    const relaxedSimdActive = this.wasmArena?.relaxedSimdActive ?? false;
+    const wasmCalls = this.totalWasmCalls;
+    const jsFallbackCalls = this.totalJsFallbackCalls;
+
+    const observedBackend: ObservedExecutionBackend =
+      wasmCalls > 0 && wasmCapable
+        ? relaxedSimdActive
+          ? 'wasm-relaxed-vnni'
+          : 'wasm-simd128'
+        : jsFallbackCalls > 0
+          ? 'scalar-js'
+          : 'unexecuted';
+
+    const kernelAcceleration: KernelAccelerationLabel =
+      observedBackend === 'wasm-relaxed-vnni'
         ? 'WASM Relaxed SIMD (VNNI)'
-        : 'WASM SIMD128 (Int8)'
-      : 'Scalar JS';
+        : observedBackend === 'wasm-simd128'
+          ? 'WASM SIMD128 (Int8)'
+          : 'Scalar JS';
 
     const opMetrics: OpExecutionMetric[] = [];
     for (const [op, stats] of this.opStats.entries()) {
+      const bStats = this.opBackendStats.get(op);
+      const opWasmCalls = bStats?.wasmCalls ?? 0;
+      const opJsFallbackCalls = bStats?.jsFallbackCalls ?? 0;
+      const opObservedBackend: ObservedExecutionBackend =
+        opWasmCalls > 0 && wasmCapable
+          ? relaxedSimdActive
+            ? 'wasm-relaxed-vnni'
+            : 'wasm-simd128'
+          : opJsFallbackCalls > 0
+            ? 'scalar-js'
+            : 'unexecuted';
+      const opSubstrate: OpExecutionMetric['substrate'] =
+        opObservedBackend === 'wasm-relaxed-vnni'
+          ? 'Verdant Tensor (Relaxed VNNI)'
+          : opObservedBackend === 'wasm-simd128'
+            ? 'Verdant Tensor (WASM SIMD128)'
+            : 'Verdant Tensor';
+
       opMetrics.push({
         op,
         calls: stats.calls,
+        wasmCalls: opWasmCalls,
+        jsFallbackCalls: opJsFallbackCalls,
+        observedBackend: opObservedBackend,
         totalMs: Number(stats.totalMs.toFixed(2)),
-        substrate,
+        substrate: opSubstrate,
       });
     }
     opMetrics.sort((a, b) => b.calls - a.calls);
@@ -1333,6 +1423,11 @@ export class VTensorBackendRegistry {
       verdantVersion: VTENSOR_CONTRACT.verdantVersion,
       llamaCppPinnedCommit: VTENSOR_CONTRACT.llamaCppPinnedCommit,
       kernelAcceleration,
+      wasmCapable,
+      relaxedSimdActive,
+      wasmCalls,
+      jsFallbackCalls,
+      observedBackend,
       wasmModuleBytes: this.wasmArena?.moduleByteSize ?? 0,
       compiledGraphReuses: this.compiledGraphReuses,
       totalGraphRuns: this.totalGraphRuns,
