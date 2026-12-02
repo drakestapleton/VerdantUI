@@ -23,14 +23,17 @@ import {
   MAX_INLINE_ENVELOPE_BYTES,
   publishV2OnlyParts,
   resolveRelayPayload,
+  type IpnsPartRef,
 } from '../src/engine/verdantIpnsMailbox';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -56,10 +59,13 @@ import {
   type VerdantHistoryPinV2,
 } from '../src/engine/stitchKernelCustody';
 import { blake3Digest, canonicalJson } from '../src/engine/studioGeneratorCatalog';
+import { keyOrderConflict } from '../src/generated/studio/history-envelope.mjs';
 import {
+  detectThreadEpochDrift,
   p256KeyThumbprint,
   threadRecordRefusal,
   verifyStitchThreadEvent,
+  type ThreadEpochDriftInfo,
 } from '../src/engine/verdantStitchSync';
 import {
   HELPER_AUTHORIZATION_SCHEMA,
@@ -119,6 +125,14 @@ const STUDIO_STEWARD_CONTEXT = 'verdant-studio';
 
 /** Thread payloads waiting for a participant's key, kept on this node instead of sent in the clear. */
 const HELD_SENDS_FILE = 'held-sends.jsonl';
+/** Durable per-mailbox IPNS sync checkpoints & unresolved predecessor cursors (public metadata only, zero keys). */
+const IPNS_SYNC_STATE_FILE = 'ipns-sync-state.json';
+const IPNS_SYNC_STATE_SCHEMA = 'verdant/mcp-ipns-sync-state/1' as const;
+const DEFAULT_MAX_UNRESOLVED_PREDECESSORS_PER_PEER = 64;
+const DEFAULT_MAX_SEEN_ABOVE_GAP_PER_PEER = 2048;
+const DEFAULT_MAX_DISCOVERY_PASSES = 3;
+const DEFAULT_RECOVERY_MAX_PREV_DEPTH = 64;
+const IPNS_MAILBOX_HINT_RE = /^k51[0-9a-z]{50,70}$/;
 
 export const IDENTITY_STREAM_SPEC = 'verdant/identity-stream/1';
 export const IDENTITY_STREAM_FILENAME = 'verdant-identity-stream.json';
@@ -160,6 +174,68 @@ export interface ThreadParticipant {
   readonly kind: ActorKind;
   readonly label?: string;
   readonly githubHandle?: string;
+  readonly ipnsMailbox?: string;
+}
+
+export interface McpIpnsPrevLocator {
+  readonly seq?: number;
+  readonly id?: string;
+  readonly digest?: string;
+  readonly sha256?: string;
+  readonly parts: readonly IpnsPartRef[];
+}
+
+export interface PersistedMailboxCheckpoint {
+  readonly mailbox: string;
+  readonly contiguousDigest?: string;
+  readonly contiguousSeq?: number;
+  readonly latestHeadDigest?: string;
+  readonly latestHeadSeq?: number;
+  readonly seenAboveGapDigests: readonly string[];
+  readonly unresolvedPredecessors: readonly McpIpnsPrevLocator[];
+  readonly coverageTruncated?: boolean;
+}
+
+export interface McpIpnsSyncStateSnapshot {
+  readonly schema: typeof IPNS_SYNC_STATE_SCHEMA;
+  readonly readerPrismId: string;
+  readonly mailboxes: Readonly<Record<string, PersistedMailboxCheckpoint>>;
+  readonly staleEpochThreads: Readonly<Record<string, ThreadEpochDriftInfo>>;
+}
+
+export type McpDeliveryStatus =
+  | { readonly state: 'sealed' }
+  | {
+      readonly state: 'held';
+      readonly waitingForKeys: readonly string[];
+      readonly rosterStale?: boolean;
+      readonly code?: string;
+      readonly reason?: string;
+      readonly localEpoch?: number;
+      readonly observedEpoch?: number;
+    };
+
+interface HeldSendRecord {
+  readonly threadId: string;
+  readonly inner: Readonly<Record<string, unknown>>;
+  readonly waitingForKeys: readonly string[];
+  readonly audience?: readonly string[];
+  readonly mlsEpoch?: number;
+  readonly rosterStale?: boolean;
+  readonly observedEpoch?: number;
+  readonly needsReview?: boolean;
+  readonly at: string;
+}
+
+interface MutableMailboxCheckpoint {
+  readonly mailbox: string;
+  contiguousDigest?: string;
+  contiguousSeq?: number;
+  latestHeadDigest?: string;
+  latestHeadSeq?: number;
+  seenAboveGapDigests: Set<string>;
+  unresolvedPredecessors: McpIpnsPrevLocator[];
+  coverageTruncated: boolean;
 }
 
 export interface UniversalThreadRecord {
@@ -218,6 +294,10 @@ export interface VerdantMcpRuntimeOptions {
   readonly owners?: ReadonlyArray<{ readonly role?: string; readonly prismId?: string; readonly publicKeyXY: readonly [string, string] }>;
   readonly subscriptionPollIntervalMs?: number;
   readonly maxRetainedThreadEvents?: number;
+  /** Maximum parked unresolved predecessor locators retained per peer mailbox before surfacing coverage truncation. */
+  readonly maxUnresolvedPredecessorsPerPeer?: number;
+  /** Maximum seen-above-gap digests retained per peer mailbox before compaction. */
+  readonly maxSeenAboveGapPerPeer?: number;
 }
 
 export type McpLogLevel =
@@ -268,6 +348,79 @@ const VERDANT_UI_ORIGIN = 'https://afflom.github.io';
 const DEFAULT_FOLLOWED_IPNS_MAILBOXES: readonly string[] = [];
 
 const te = new TextEncoder();
+
+function writeJsonAtomic(filePath: string, value: unknown): void {
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  renameSync(tmp, filePath);
+}
+
+function ipnsPrevLocatorKey(loc: McpIpnsPrevLocator): string {
+  if (typeof loc.digest === 'string' && loc.digest) return `d:${loc.digest}`;
+  if (typeof loc.sha256 === 'string' && loc.sha256) return `s:${loc.sha256}`;
+  return `p:${loc.parts.map((p) => `${p.ipns}:${p.sha256}:${p.bytes}`).join('|')}`;
+}
+
+function normalizePrevLocator(raw: unknown): McpIpnsPrevLocator | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as {
+    seq?: unknown;
+    id?: unknown;
+    digest?: unknown;
+    sha256?: unknown;
+    parts?: unknown;
+  };
+  if (!Array.isArray(obj.parts) || obj.parts.length === 0) return undefined;
+  const parts: IpnsPartRef[] = [];
+  for (const part of obj.parts) {
+    if (!part || typeof part !== 'object') return undefined;
+    const p = part as { ipns?: unknown; bytes?: unknown; sha256?: unknown };
+    if (
+      typeof p.ipns !== 'string' ||
+      !p.ipns ||
+      typeof p.bytes !== 'number' ||
+      !Number.isFinite(p.bytes) ||
+      p.bytes <= 0 ||
+      typeof p.sha256 !== 'string' ||
+      !p.sha256
+    ) {
+      return undefined;
+    }
+    parts.push({ ipns: p.ipns, bytes: Math.floor(p.bytes), sha256: p.sha256 });
+  }
+  return {
+    ...(typeof obj.seq === 'number' && Number.isFinite(obj.seq) ? { seq: Math.floor(obj.seq) } : {}),
+    ...(typeof obj.id === 'string' && obj.id ? { id: obj.id } : {}),
+    ...(typeof obj.digest === 'string' && obj.digest ? { digest: obj.digest } : {}),
+    ...(typeof obj.sha256 === 'string' && obj.sha256 ? { sha256: obj.sha256 } : {}),
+    parts,
+  };
+}
+
+function extractPrevLocator(env: VerdantEnvelopeV2): McpIpnsPrevLocator | undefined {
+  const payload = env.payload as { prev?: unknown } | undefined;
+  return normalizePrevLocator(payload?.prev);
+}
+
+function dedupePrevLocators(list: readonly McpIpnsPrevLocator[]): McpIpnsPrevLocator[] {
+  const seen = new Set<string>();
+  const out: McpIpnsPrevLocator[] = [];
+  for (const loc of list) {
+    const k = ipnsPrevLocatorKey(loc);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(loc);
+  }
+  return out;
+}
+
+function audienceOfParticipants(participants: readonly { readonly prismId: string }[]): string[] {
+  return Array.from(new Set(participants.map((p) => p.prismId))).sort();
+}
+
+function sameAudience(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -798,6 +951,7 @@ export class VerdantMcpRuntime {
   private readonly identityPath: string;
   private readonly streamStatePath: string;
   private readonly kernelCatalogPath: string;
+  private readonly ipnsSyncStatePath: string;
   private readonly github: GitHubIdentityBridge;
   private readonly relay: StitchRelayBridge;
   private readonly customRelayInjected: boolean;
@@ -822,6 +976,8 @@ export class VerdantMcpRuntime {
   private readonly ingressBudget: IngressBudget;
   private readonly subscriptionPollIntervalMs: number;
   private readonly maxRetainedThreadEvents: number;
+  private readonly maxUnresolvedPredecessorsPerPeer: number;
+  private readonly maxSeenAboveGapPerPeer: number;
   private readonly subscriptions = new Set<string>();
   private readonly subscriptionViewers = new Map<string, string>();
   private readonly notificationListeners = new Set<(notif: McpJsonRpcNotification) => void>();
@@ -840,6 +996,7 @@ export class VerdantMcpRuntime {
     this.identityPath = join(this.dataDir, 'identity.json');
     this.streamStatePath = join(this.dataDir, 'github-stream.json');
     this.kernelCatalogPath = join(this.dataDir, 'kernel-catalog.json');
+    this.ipnsSyncStatePath = join(this.dataDir, IPNS_SYNC_STATE_FILE);
     this.processedForgeProposalsPath = join(this.cwd, '.verdant', 'forge', 'processed-proposals.json');
     this.delegatedRoutingUrl = (options.delegatedRoutingUrl ?? DEFAULT_DELEGATED_ROUTING_URL).replace(/\/+$/, '');
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
@@ -870,6 +1027,14 @@ export class VerdantMcpRuntime {
     }
     this.subscriptionPollIntervalMs = options.subscriptionPollIntervalMs ?? 0;
     this.maxRetainedThreadEvents = Math.max(1, options.maxRetainedThreadEvents ?? 1000);
+    this.maxUnresolvedPredecessorsPerPeer = Math.max(
+      1,
+      Math.floor(options.maxUnresolvedPredecessorsPerPeer ?? DEFAULT_MAX_UNRESOLVED_PREDECESSORS_PER_PEER),
+    );
+    this.maxSeenAboveGapPerPeer = Math.max(
+      1,
+      Math.floor(options.maxSeenAboveGapPerPeer ?? DEFAULT_MAX_SEEN_ABOVE_GAP_PER_PEER),
+    );
     this.github = options.githubBridge ?? createGhCliBridge();
     const openMailboxUrl = (options.openMailboxUrl ?? process.env.VERDANT_OPEN_MAILBOX_URL ?? '').trim();
     this.customRelayInjected = Boolean(options.relayBridge);
@@ -1012,6 +1177,7 @@ export class VerdantMcpRuntime {
       updatedAt: new Date().toISOString(),
     };
     writeFileSync(join(this.threadsDir, `${threadId}.json`), `${JSON.stringify(updated, null, 2)}\n`);
+    this.reconcileEpochDriftAfterThreadUpdate(updated);
     return updated;
   }
 
@@ -1021,10 +1187,13 @@ export class VerdantMcpRuntime {
     appendFileSync(join(this.threadsDir, `${threadId}.jsonl`), `${JSON.stringify(ev)}\n`);
     const t = this.readThread(threadId);
     if (t) {
-      writeFileSync(
-        join(this.threadsDir, `${threadId}.json`),
-        `${JSON.stringify({ ...t, updatedAt: ev.at }, null, 2)}\n`,
-      );
+      const nextUpdatedAt = ev.at >= t.updatedAt ? ev.at : t.updatedAt;
+      if (nextUpdatedAt !== t.updatedAt) {
+        writeFileSync(
+          join(this.threadsDir, `${threadId}.json`),
+          `${JSON.stringify({ ...t, updatedAt: nextUpdatedAt }, null, 2)}\n`,
+        );
+      }
     }
     const threadUri = `verdant://thread/${threadId}`;
     const subscribedViewer = this.subscriptionViewers.get(threadUri);
@@ -1515,8 +1684,9 @@ export class VerdantMcpRuntime {
         });
       let env = await signEnv({ relayPayload });
       let envJson = JSON.stringify(env);
-      if (te.encode(envJson).byteLength > MAX_INLINE_ENVELOPE_BYTES) {
-        // Too large for a head record: address the payload by sha256 in immutable parts.
+      if (te.encode(envJson).byteLength > MAX_INLINE_ENVELOPE_BYTES || keyOrderConflict(relayPayload) !== null) {
+        // Too large for a head record or contains locale-ambiguous map keys (e.g. hex recipient Prism IDs):
+        // address the payload by sha256 in immutable parts.
         const payloadBytes = te.encode(JSON.stringify(relayPayload));
         const stored = await publishV2OnlyParts(this.delegatedRoutingUrl, payloadBytes, this.fetchImpl);
         env = await signEnv({
@@ -1566,30 +1736,383 @@ export class VerdantMcpRuntime {
     }
   }
 
+  private lastDelivery: McpDeliveryStatus | null = null;
+  private readonly seenIpnsEnvelopeDigests = new Set<string>();
+  /** Verified envelopes whose payload parts could not be read yet; retried on every sync. */
+  private readonly unresolvedIpnsEnvelopes = new Map<string, VerdantEnvelopeV2>();
+  private syncStateLoadedForReader: string | null = null;
+  private readonly mailboxCheckpoints = new Map<string, MutableMailboxCheckpoint>();
+  private readonly staleEpochThreads = new Map<string, ThreadEpochDriftInfo>();
+
+  private ensureSyncStateLoaded(readerPrismId: string): void {
+    if (this.syncStateLoadedForReader === readerPrismId) return;
+    this.syncStateLoadedForReader = readerPrismId;
+    this.mailboxCheckpoints.clear();
+    this.staleEpochThreads.clear();
+    if (!existsSync(this.ipnsSyncStatePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.ipnsSyncStatePath, 'utf8')) as Partial<McpIpnsSyncStateSnapshot>;
+      if (parsed.schema !== IPNS_SYNC_STATE_SCHEMA) return;
+      // Bind durable checkpoint state strictly to the authorized reader scope.
+      if (typeof parsed.readerPrismId !== 'string' || parsed.readerPrismId !== readerPrismId) return;
+      if (parsed.mailboxes && typeof parsed.mailboxes === 'object') {
+        for (const [mbKey, raw] of Object.entries(parsed.mailboxes)) {
+          if (!raw || typeof raw !== 'object') continue;
+          const mailbox = typeof raw.mailbox === 'string' && /^k51[a-z0-9]+$/i.test(raw.mailbox) ? raw.mailbox : mbKey;
+          if (!/^k51[a-z0-9]+$/i.test(mailbox)) continue;
+          const unresolved: McpIpnsPrevLocator[] = [];
+          if (Array.isArray(raw.unresolvedPredecessors)) {
+            for (const item of raw.unresolvedPredecessors) {
+              const norm = normalizePrevLocator(item);
+              if (norm) unresolved.push(norm);
+            }
+          }
+          const seenAbove = new Set<string>();
+          if (Array.isArray(raw.seenAboveGapDigests)) {
+            for (const d of raw.seenAboveGapDigests) {
+              if (typeof d === 'string' && d) seenAbove.add(d);
+            }
+          }
+          const cp: MutableMailboxCheckpoint = {
+            mailbox,
+            ...(typeof raw.contiguousDigest === 'string' && raw.contiguousDigest
+              ? { contiguousDigest: raw.contiguousDigest }
+              : {}),
+            ...(typeof raw.contiguousSeq === 'number' && Number.isFinite(raw.contiguousSeq)
+              ? { contiguousSeq: Math.floor(raw.contiguousSeq) }
+              : {}),
+            ...(typeof raw.latestHeadDigest === 'string' && raw.latestHeadDigest
+              ? { latestHeadDigest: raw.latestHeadDigest }
+              : {}),
+            ...(typeof raw.latestHeadSeq === 'number' && Number.isFinite(raw.latestHeadSeq)
+              ? { latestHeadSeq: Math.floor(raw.latestHeadSeq) }
+              : {}),
+            seenAboveGapDigests: seenAbove,
+            unresolvedPredecessors: dedupePrevLocators(unresolved).slice(0, this.maxUnresolvedPredecessorsPerPeer),
+            coverageTruncated: raw.coverageTruncated === true,
+          };
+          this.mailboxCheckpoints.set(mailbox, cp);
+          if (cp.contiguousDigest) this.seenIpnsEnvelopeDigests.add(cp.contiguousDigest);
+          if (cp.latestHeadDigest) this.seenIpnsEnvelopeDigests.add(cp.latestHeadDigest);
+          for (const d of cp.seenAboveGapDigests) this.seenIpnsEnvelopeDigests.add(d);
+        }
+      }
+      if (parsed.staleEpochThreads && typeof parsed.staleEpochThreads === 'object') {
+        for (const [threadId, drift] of Object.entries(parsed.staleEpochThreads)) {
+          if (
+            !drift ||
+            typeof drift !== 'object' ||
+            typeof drift.threadId !== 'string' ||
+            !Number.isFinite(drift.localEpoch) ||
+            !Number.isFinite(drift.observedEpoch) ||
+            drift.observedEpoch <= drift.localEpoch
+          ) {
+            continue;
+          }
+          const held = this.readThread(threadId);
+          if (held && held.mlsEpoch >= drift.observedEpoch) continue;
+          this.staleEpochThreads.set(threadId, {
+            threadId,
+            localEpoch: held ? held.mlsEpoch : drift.localEpoch,
+            observedEpoch: drift.observedEpoch,
+            observedEventId: String(drift.observedEventId ?? 'unknown'),
+            observedSenderPrismId: String(drift.observedSenderPrismId ?? 'unknown'),
+            reason: 'higher-event-epoch',
+            detectedAt: typeof drift.detectedAt === 'string' ? drift.detectedAt : new Date().toISOString(),
+          });
+        }
+      }
+    } catch {
+      // Ignore corrupt optional sync state file
+    }
+  }
+
+  private getOrCreateMailboxCheckpoint(mailbox: string): MutableMailboxCheckpoint {
+    let cp = this.mailboxCheckpoints.get(mailbox);
+    if (!cp) {
+      cp = {
+        mailbox,
+        seenAboveGapDigests: new Set<string>(),
+        unresolvedPredecessors: [],
+        coverageTruncated: false,
+      };
+      this.mailboxCheckpoints.set(mailbox, cp);
+    }
+    return cp;
+  }
+
+  private persistSyncState(): void {
+    const readerPrismId = this.syncStateLoadedForReader ?? this.identity?.prismId;
+    if (!readerPrismId) return;
+    const mailboxes: Record<string, PersistedMailboxCheckpoint> = {};
+    for (const [mb, cp] of this.mailboxCheckpoints.entries()) {
+      mailboxes[mb] = {
+        mailbox: cp.mailbox,
+        ...(cp.contiguousDigest ? { contiguousDigest: cp.contiguousDigest } : {}),
+        ...(cp.contiguousSeq !== undefined ? { contiguousSeq: cp.contiguousSeq } : {}),
+        ...(cp.latestHeadDigest ? { latestHeadDigest: cp.latestHeadDigest } : {}),
+        ...(cp.latestHeadSeq !== undefined ? { latestHeadSeq: cp.latestHeadSeq } : {}),
+        seenAboveGapDigests: Array.from(cp.seenAboveGapDigests),
+        unresolvedPredecessors: [...cp.unresolvedPredecessors],
+        ...(cp.coverageTruncated ? { coverageTruncated: true } : {}),
+      };
+    }
+    const staleEpochThreads: Record<string, ThreadEpochDriftInfo> = {};
+    for (const [tid, drift] of this.staleEpochThreads.entries()) {
+      staleEpochThreads[tid] = drift;
+    }
+    const doc: McpIpnsSyncStateSnapshot = {
+      schema: IPNS_SYNC_STATE_SCHEMA,
+      readerPrismId,
+      mailboxes,
+      staleEpochThreads,
+    };
+    try {
+      mkdirSync(this.dataDir, { recursive: true });
+      writeJsonAtomic(this.ipnsSyncStatePath, doc);
+    } catch {
+      // Non-fatal persistence failure when dataDir is read-only
+    }
+  }
+
+  /** Pending incomplete `prev` cursors per peer mailbox (resumed on subsequent polls and across restarts). */
+  getResumePrevByPeer(): Readonly<Record<string, readonly McpIpnsPrevLocator[]>> {
+    if (this.identity?.prismId) this.ensureSyncStateLoaded(this.identity.prismId);
+    const out: Record<string, readonly McpIpnsPrevLocator[]> = {};
+    for (const [mb, cp] of this.mailboxCheckpoints.entries()) {
+      if (cp.unresolvedPredecessors.length > 0) {
+        out[mb] = [...cp.unresolvedPredecessors];
+      }
+    }
+    return out;
+  }
+
+  /** Threads where a cryptographically verified member event carried an epoch higher than the held thread record. */
+  getStaleEpochThreads(): Readonly<Record<string, ThreadEpochDriftInfo>> {
+    if (this.identity?.prismId) this.ensureSyncStateLoaded(this.identity.prismId);
+    const out: Record<string, ThreadEpochDriftInfo> = {};
+    for (const tid of this.staleEpochThreads.keys()) {
+      const active = this.getActiveThreadEpochDrift(tid);
+      if (active) out[tid] = active;
+    }
+    return out;
+  }
+
+  /** Full durable IPNS sync checkpoint snapshot for inspection and auditing (contains zero private keys). */
+  getIpnsSyncState(): McpIpnsSyncStateSnapshot {
+    if (this.identity?.prismId) this.ensureSyncStateLoaded(this.identity.prismId);
+    const mailboxes: Record<string, PersistedMailboxCheckpoint> = {};
+    for (const [mb, cp] of this.mailboxCheckpoints.entries()) {
+      mailboxes[mb] = {
+        mailbox: cp.mailbox,
+        ...(cp.contiguousDigest ? { contiguousDigest: cp.contiguousDigest } : {}),
+        ...(cp.contiguousSeq !== undefined ? { contiguousSeq: cp.contiguousSeq } : {}),
+        ...(cp.latestHeadDigest ? { latestHeadDigest: cp.latestHeadDigest } : {}),
+        ...(cp.latestHeadSeq !== undefined ? { latestHeadSeq: cp.latestHeadSeq } : {}),
+        seenAboveGapDigests: Array.from(cp.seenAboveGapDigests),
+        unresolvedPredecessors: [...cp.unresolvedPredecessors],
+        ...(cp.coverageTruncated ? { coverageTruncated: true } : {}),
+      };
+    }
+    return {
+      schema: IPNS_SYNC_STATE_SCHEMA,
+      readerPrismId: this.syncStateLoadedForReader ?? this.identity?.prismId ?? '',
+      mailboxes,
+      staleEpochThreads: this.getStaleEpochThreads(),
+    };
+  }
+
+  getLastDelivery(): McpDeliveryStatus | null {
+    return this.lastDelivery;
+  }
+
+  private getActiveThreadEpochDrift(threadId: string): ThreadEpochDriftInfo | null {
+    const drift = this.staleEpochThreads.get(threadId);
+    if (!drift) return null;
+    const held = this.readThread(threadId);
+    if (held && held.mlsEpoch >= drift.observedEpoch) {
+      this.staleEpochThreads.delete(threadId);
+      this.persistSyncState();
+      return null;
+    }
+    if (held && held.mlsEpoch > drift.localEpoch) {
+      const updated: ThreadEpochDriftInfo = { ...drift, localEpoch: held.mlsEpoch };
+      this.staleEpochThreads.set(threadId, updated);
+      return updated;
+    }
+    return drift;
+  }
+
+  private recordThreadEpochDrift(drift: ThreadEpochDriftInfo): void {
+    const prev = this.staleEpochThreads.get(drift.threadId);
+    if (prev && prev.observedEpoch >= drift.observedEpoch && prev.localEpoch === drift.localEpoch) {
+      return;
+    }
+    const merged: ThreadEpochDriftInfo = prev
+      ? {
+          ...drift,
+          observedEpoch: Math.max(prev.observedEpoch, drift.observedEpoch),
+          localEpoch: Math.max(prev.localEpoch, drift.localEpoch),
+        }
+      : drift;
+    this.staleEpochThreads.set(drift.threadId, merged);
+    this.persistSyncState();
+    this.bus.emit({
+      name: 'mcp.thread.epoch_drift',
+      endpointKind: 'observer',
+      endpointId: 'verdant-mcp',
+      status: 'error',
+      attributes: {
+        threadId: merged.threadId,
+        localEpoch: merged.localEpoch,
+        observedEpoch: merged.observedEpoch,
+        observedEventId: merged.observedEventId,
+        observedSenderPrismId: merged.observedSenderPrismId,
+      },
+    });
+    this.emitLogAlert('warning', 'verdant.sync', {
+      code: 'ERR_STALE_THREAD_EPOCH',
+      uri: `verdant://thread/${merged.threadId}`,
+      threadId: merged.threadId,
+      localEpoch: merged.localEpoch,
+      observedEpoch: merged.observedEpoch,
+      observedEventId: merged.observedEventId,
+      observedSenderPrismId: merged.observedSenderPrismId,
+      reason: `local thread ${merged.threadId} epoch ${merged.localEpoch} is behind verified epoch ${merged.observedEpoch}`,
+    });
+  }
+
+  private reconcileEpochDriftAfterThreadUpdate(thread: UniversalThreadRecord): void {
+    const drift = this.staleEpochThreads.get(thread.id);
+    if (!drift) return;
+    if (thread.mlsEpoch >= drift.observedEpoch) {
+      this.staleEpochThreads.delete(thread.id);
+      this.persistSyncState();
+    } else if (thread.mlsEpoch > drift.localEpoch) {
+      this.staleEpochThreads.set(thread.id, { ...drift, localEpoch: thread.mlsEpoch });
+      this.persistSyncState();
+    }
+  }
+
+  private hasPendingPredecessorForThread(threadId: string, selfPrismId: string): boolean {
+    const thread = this.readThread(threadId);
+    if (!thread) return false;
+    const profiles = this.getStudioAdapter().readPeerProfilesForFollow();
+    const revoked = this.getRevokedHelperPrismIds();
+    for (const p of thread.participants) {
+      if (p.prismId === selfPrismId || revoked.has(p.prismId)) continue;
+      const hint = p.ipnsMailbox;
+      const mb =
+        profiles[p.prismId]?.ipnsMailbox ??
+        (typeof hint === 'string' && IPNS_MAILBOX_HINT_RE.test(hint) ? hint : undefined);
+      if (mb && (this.mailboxCheckpoints.get(mb)?.unresolvedPredecessors.length ?? 0) > 0) {
+        return true;
+      }
+    }
+    for (const mb of this.followedMailboxes) {
+      if ((this.mailboxCheckpoints.get(mb)?.unresolvedPredecessors.length ?? 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Thread traffic leaves this node only sealed to every participant. When a participant's key is
-   * not held, the payload is kept here as a draft instead of being published in the clear, and is
-   * sent once their signed profile arrives.
+   * not held, OR when a verified member event has proven our local thread epoch is stale, the
+   * payload is kept here as a draft instead of being published in the clear or to a stale roster.
    */
   private async publishThreadPayloadSealed(
     id: PrismInstanceIdentity,
     threadId: string,
     inner: Readonly<Record<string, unknown>>,
-  ): Promise<{ readonly state: 'sealed' } | { readonly state: 'held'; readonly waitingForKeys: readonly string[] }> {
+    opts?: {
+      readonly senderPrismId?: string;
+      readonly skipPersistHeld?: boolean;
+      readonly frozenAudience?: readonly string[];
+      readonly frozenEpoch?: number;
+    },
+  ): Promise<McpDeliveryStatus> {
+    this.ensureSyncStateLoaded(id.prismId);
     const thread = this.readThread(threadId);
     const participants = thread ? thread.participants.map((p) => p.prismId) : [];
+    const currentAudience = audienceOfParticipants(thread?.participants ?? []);
+    const senderPrismId = opts?.senderPrismId ?? id.prismId;
+    if (thread && !thread.participants.some((p) => p.prismId === senderPrismId || p.prismId === id.prismId)) {
+      const reason = `refused ERR_NOT_THREAD_MEMBER: ${senderPrismId} is not a current participant of ${threadId}`;
+      this.emitLogAlert('warning', 'verdant.security', {
+        code: 'ERR_NOT_THREAD_MEMBER',
+        uri: `verdant://thread/${threadId}`,
+        threadId,
+        senderPrismId,
+        reason,
+      });
+      return {
+        state: 'held',
+        waitingForKeys: [],
+        code: 'ERR_NOT_THREAD_MEMBER',
+        reason,
+      };
+    }
     const missing = thread
       ? this.getStudioAdapter().missingRecipientKeys(participants, id.prismId)
       : ['(thread record not held)'];
+
+    // Never seal outbound traffic to a thread whose local roster is known to be behind a verified epoch.
+    const drift = this.getActiveThreadEpochDrift(threadId);
+    if (drift && (!thread || thread.mlsEpoch < drift.observedEpoch)) {
+      const localEpoch = thread?.mlsEpoch ?? drift.localEpoch;
+      const reason = `refused ERR_STALE_THREAD_EPOCH: thread ${threadId} local epoch ${localEpoch} is behind verified observed epoch ${drift.observedEpoch}; holding outbound draft until roster converges`;
+      this.emitLogAlert('warning', 'verdant.sync', {
+        code: 'ERR_STALE_THREAD_EPOCH',
+        uri: `verdant://thread/${threadId}`,
+        threadId,
+        localEpoch,
+        observedEpoch: drift.observedEpoch,
+        rosterStale: true,
+        reason,
+      });
+      if (!opts?.skipPersistHeld) {
+        const entry: HeldSendRecord = {
+          threadId,
+          inner,
+          waitingForKeys: missing,
+          audience: opts?.frozenAudience ?? currentAudience,
+          mlsEpoch: opts?.frozenEpoch ?? localEpoch,
+          rosterStale: true,
+          observedEpoch: drift.observedEpoch,
+          needsReview: true,
+          at: new Date().toISOString(),
+        };
+        appendFileSync(join(this.dataDir, HELD_SENDS_FILE), `${JSON.stringify(entry)}\n`);
+      }
+      return {
+        state: 'held',
+        waitingForKeys: missing,
+        rosterStale: true,
+        code: 'ERR_STALE_THREAD_EPOCH',
+        reason,
+        localEpoch,
+        observedEpoch: drift.observedEpoch,
+      };
+    }
+
     const sealed = missing.length
       ? null
       : await this.getStudioAdapter().sealChatForParticipants({ threadId, participantPrismIds: participants, innerPayload: inner });
     if (!sealed) {
       const waitingForKeys = missing.length ? missing : participants.filter((p) => p !== id.prismId);
-      appendFileSync(
-        join(this.dataDir, HELD_SENDS_FILE),
-        `${JSON.stringify({ threadId, inner, waitingForKeys, at: new Date().toISOString() })}\n`,
-      );
+      if (!opts?.skipPersistHeld) {
+        const entry: HeldSendRecord = {
+          threadId,
+          inner,
+          waitingForKeys,
+          audience: opts?.frozenAudience ?? currentAudience,
+          mlsEpoch: opts?.frozenEpoch ?? thread?.mlsEpoch,
+          at: new Date().toISOString(),
+        };
+        appendFileSync(join(this.dataDir, HELD_SENDS_FILE), `${JSON.stringify(entry)}\n`);
+      }
       return { state: 'held', waitingForKeys };
     }
     await this.publishRelayPayloadToPublicIpns(
@@ -1601,59 +2124,97 @@ export class VerdantMcpRuntime {
     return { state: 'sealed' };
   }
 
-  /** Sends every held draft whose recipients' keys are now held; the rest stay held. */
+  /**
+   * Sends every held draft whose recipients' keys are now held AND whose frozen audience still
+   * matches the current signed roster. Drafts written under an earlier roster (or held due to
+   * epoch drift) stay held under their original audience for explicit review instead of being
+   * silently re-sealed to newly added participants.
+   */
   async retryHeldSends(): Promise<{ readonly sent: number; readonly held: number }> {
     const path = join(this.dataDir, HELD_SENDS_FILE);
     if (!existsSync(path)) return { sent: 0, held: 0 };
     const id = await this.ensureInitialized();
+    this.ensureSyncStateLoaded(id.prismId);
     const lines = readFileSync(path, 'utf8').split('\n').filter((l) => l.trim());
-    writeFileSync(path, '');
+    const remaining: HeldSendRecord[] = [];
     let sent = 0;
     for (const line of lines) {
-      let held: { threadId: string; inner: Record<string, unknown> };
+      let held: HeldSendRecord;
       try {
-        held = JSON.parse(line) as typeof held;
+        held = JSON.parse(line) as HeldSendRecord;
       } catch {
         continue;
       }
-      const res = await this.publishThreadPayloadSealed(id, held.threadId, held.inner);
-      if (res.state === 'sealed') sent += 1;
+      const thread = this.readThread(held.threadId);
+      const currentAudience = thread ? audienceOfParticipants(thread.participants) : [];
+      const frozenAudience = Array.isArray(held.audience) ? [...held.audience].sort() : null;
+      const audienceChanged =
+        Boolean(frozenAudience && frozenAudience.length > 0 && thread && !sameAudience(frozenAudience, currentAudience));
+      if (held.rosterStale || held.needsReview || audienceChanged) {
+        remaining.push({
+          ...held,
+          needsReview: true,
+        });
+        continue;
+      }
+      const res = await this.publishThreadPayloadSealed(id, held.threadId, held.inner, {
+        skipPersistHeld: true,
+        ...(frozenAudience ? { frozenAudience } : {}),
+        ...(held.mlsEpoch !== undefined ? { frozenEpoch: held.mlsEpoch } : {}),
+      });
+      if (res.state === 'sealed') {
+        sent += 1;
+      } else {
+        remaining.push({
+          ...held,
+          waitingForKeys: res.waitingForKeys,
+          ...(res.rosterStale ? { rosterStale: true, needsReview: true } : {}),
+          ...(res.observedEpoch !== undefined ? { observedEpoch: res.observedEpoch } : {}),
+        });
+      }
     }
-    return { sent, held: lines.length - sent };
+    const serialized = remaining.map((r) => `${JSON.stringify(r)}\n`).join('');
+    const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    writeFileSync(tmp, serialized);
+    renameSync(tmp, path);
+    return { sent, held: remaining.length };
   }
-
-  private lastDelivery: { readonly state: 'sealed' } | { readonly state: 'held'; readonly waitingForKeys: readonly string[] } | null =
-    null;
 
   private async publishThreadEventToPublicIpns(
     id: PrismInstanceIdentity,
     event: UniversalThreadEvent,
+    senderPrismId?: string,
   ): Promise<void> {
-    this.lastDelivery = await this.publishThreadPayloadSealed(id, event.threadId, {
-      type: 'verdant/thread-event/1',
-      event,
-    });
+    this.lastDelivery = await this.publishThreadPayloadSealed(
+      id,
+      event.threadId,
+      {
+        type: 'verdant/thread-event/1',
+        event,
+      },
+      { senderPrismId },
+    );
   }
 
-  /** Mailboxes of the other participants in threads this node is a member of. */
-  private memberMailboxes(self: string): string[] {
+  /** Mailboxes of the other non-revoked participants in threads this node is a member of. */
+  private memberMailboxes(self: string, revoked?: ReadonlySet<string>): string[] {
     const profiles = this.getStudioAdapter().readPeerProfilesForFollow();
+    const revokedSet = revoked ?? this.getRevokedHelperPrismIds();
     const out = new Set<string>();
     for (const t of this.readThreads()) {
       if (!t.participants.some((p) => p.prismId === self)) continue;
       for (const p of t.participants) {
+        if (revokedSet.has(p.prismId)) continue;
         // Profile first, else the roster's mailbox hint (what is read there must still be signed by them).
-        const hint = (p as { ipnsMailbox?: unknown }).ipnsMailbox;
-        const mb = profiles[p.prismId]?.ipnsMailbox ?? (typeof hint === 'string' && /^k51[0-9a-z]{50,70}$/.test(hint) ? hint : undefined);
+        const hint = p.ipnsMailbox;
+        const mb =
+          profiles[p.prismId]?.ipnsMailbox ??
+          (typeof hint === 'string' && IPNS_MAILBOX_HINT_RE.test(hint) ? hint : undefined);
         if (p.prismId !== self && mb) out.add(mb);
       }
     }
     return [...out];
   }
-
-  private readonly seenIpnsEnvelopeDigests = new Set<string>();
-  /** Verified envelopes whose payload parts could not be read yet; retried on every sync. */
-  private readonly unresolvedIpnsEnvelopes = new Map<string, VerdantEnvelopeV2>();
 
   /**
    * Discovers and ingests verified thread-created/updated records AND thread events directly
@@ -1761,11 +2322,17 @@ export class VerdantMcpRuntime {
 
   async syncFromPublicIpnsMailboxes(options?: {
     readonly maxPrevDepth?: number;
+    readonly maxDiscoveryPasses?: number;
+    readonly recoveryThreadIds?: readonly string[];
   }): Promise<{
     readonly ingested: number;
     readonly refused: ReadonlyArray<{ readonly eventId: string; readonly reason: string }>;
+    readonly staleEpochThreads?: Readonly<Record<string, ThreadEpochDriftInfo>>;
+    readonly resumedPeers?: readonly string[];
+    readonly unresolvedCoverageMailboxes?: readonly string[];
   }> {
     const id = await this.ensureInitialized();
+    this.ensureSyncStateLoaded(id.prismId);
     // Keep this node's signed key profile fresh at its mailbox head, so a tab that lost or never
     // saw it (new device, cleared archive) gets the key and does not hold drafts for it.
     await this.refreshOwnProfileIfStale(id).catch(() => undefined);
@@ -1773,93 +2340,514 @@ export class VerdantMcpRuntime {
       typeof options?.maxPrevDepth === 'number' && Number.isFinite(options.maxPrevDepth)
         ? Math.max(0, Math.floor(options.maxPrevDepth))
         : Number.POSITIVE_INFINITY;
+    const maxDiscoveryPasses =
+      typeof options?.maxDiscoveryPasses === 'number' && Number.isFinite(options.maxDiscoveryPasses)
+        ? Math.max(1, Math.min(6, Math.floor(options.maxDiscoveryPasses)))
+        : DEFAULT_MAX_DISCOVERY_PASSES;
     const refused: Array<{ readonly eventId: string; readonly reason: string }> = [];
     let ingested = 0;
-
-    // Always prioritize Alex's verified browser mailbox first, plus our own local mailbox, pending join owner mailbox, and all followed mailboxes
-    const mailboxes = Array.from(this.followedMailboxes);
-    const pendingJoinPath = join(this.dataDir, 'pending-helper-join.json');
-    if (existsSync(pendingJoinPath)) {
-      try {
-        const pending = JSON.parse(readFileSync(pendingJoinPath, 'utf8')) as { ownerIpnsMailbox?: string };
-        if (typeof pending.ownerIpnsMailbox === 'string' && !mailboxes.includes(pending.ownerIpnsMailbox)) {
-          mailboxes.push(pending.ownerIpnsMailbox);
-        }
-      } catch {
-        // Ignore corrupt pending-helper-join.json
-      }
-    }
+    const resumedPeersSet = new Set<string>();
     const localIpns = this.getLocalMailboxIpnsName();
-    if (localIpns && !mailboxes.includes(localIpns)) {
-      mailboxes.push(localIpns);
-    }
-    for (const mb of this.memberMailboxes(id.prismId)) if (!mailboxes.includes(mb)) mailboxes.push(mb);
-    const ordered = mailboxes;
+    let syncStateDirty = false;
+
+    const collectTargetMailboxes = (): string[] => {
+      const revoked = this.getRevokedHelperPrismIds();
+      const mailboxes: string[] = [];
+      const add = (mb: string | undefined) => {
+        if (typeof mb === 'string' && mb && !mailboxes.includes(mb)) {
+          mailboxes.push(mb);
+        }
+      };
+      for (const mb of this.followedMailboxes) add(mb);
+      const pendingJoinPath = join(this.dataDir, 'pending-helper-join.json');
+      if (existsSync(pendingJoinPath)) {
+        try {
+          const pending = JSON.parse(readFileSync(pendingJoinPath, 'utf8')) as { ownerIpnsMailbox?: string };
+          if (typeof pending.ownerIpnsMailbox === 'string') add(pending.ownerIpnsMailbox);
+        } catch {
+          // Ignore corrupt pending-helper-join.json
+        }
+      }
+      if (localIpns) add(localIpns);
+      for (const mb of this.memberMailboxes(id.prismId, revoked)) add(mb);
+      // Include any peer with parked unresolved predecessors so transient gaps always resume.
+      for (const [mb, cp] of this.mailboxCheckpoints.entries()) {
+        if (cp.unresolvedPredecessors.length > 0) add(mb);
+      }
+      return mailboxes;
+    };
 
     // Part reads use the host cache key and send the VerdantUI Origin, so a host read never leaves a shared-cache
     // copy of a browser read URL without Access-Control-Allow-Origin (the v0.18.18 lockout, evt-e47f323c1ebb).
     const hostPartFetch: typeof fetch = (input, init) =>
       this.fetchImpl(input, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), Origin: VERDANT_UI_ORIGIN } });
-    const fetchVerifiedRecord = async (ipnsName: string, head = false) => {
+
+    type FetchVerifiedResult =
+      | { readonly ok: true; readonly embeddedBytes: Uint8Array; readonly sequence?: number }
+      | { readonly ok: false; readonly budgetRefused?: boolean };
+
+    const fetchVerifiedRecord = async (ipnsName: string, head = false): Promise<FetchVerifiedResult> => {
       const url = head
         ? ipnsHeadReadUrl(this.delegatedRoutingUrl, ipnsName, IPNS_READ_VIA_HOST)
         : ipnsRecordReadUrl(this.delegatedRoutingUrl, ipnsName, IPNS_READ_VIA_HOST);
-      const res = await this.fetchImpl(url, {
-        headers: { Accept: 'application/vnd.ipfs.ipns-record', Origin: VERDANT_UI_ORIGIN },
-        cache: 'no-store',
-      });
-      if (!res.ok) return null;
+      let res: Response;
+      try {
+        res = await this.fetchImpl(url, {
+          headers: { Accept: 'application/vnd.ipfs.ipns-record', Origin: VERDANT_UI_ORIGIN },
+          cache: 'no-store',
+        });
+      } catch {
+        return { ok: false };
+      }
+      if (!res.ok) return { ok: false };
       const bytes = new Uint8Array(await res.arrayBuffer());
       // RFC 4732: charge the mailbox's ingress budget on size before any signature or decrypt work.
       if (ipnsName !== localIpns) {
         const admitted = this.ingressBudget.admit(ipnsName, bytes.byteLength, Date.now());
         if (!admitted.ok) {
           refused.push({ eventId: `mailbox:${ipnsName}`, reason: `refused ERR_INGRESS_${admitted.reason.toUpperCase().replace('-', '_')}: ${ipnsName}` });
-          return null;
+          return { ok: false, budgetRefused: true };
         }
       }
       const dec = await verifyAndDecodeIpnsV2Record(ipnsName, bytes);
-      if (!dec.ok || !dec.embeddedBytes) return null;
-      return dec;
+      if (!dec.ok || !dec.embeddedBytes) return { ok: false };
+      const seqNum = typeof dec.sequence === 'number' && Number.isFinite(dec.sequence) ? Number(dec.sequence) : undefined;
+      return { ok: true, embeddedBytes: dec.embeddedBytes, ...(seqNum !== undefined ? { sequence: seqNum } : {}) };
     };
 
-    const ingestRelayPayload = async (
-      msg: {
-        readonly type?: string;
-        readonly profile?: SubstrateProfileRecord;
-        readonly sealedChat?: SealedChatEnvelopePayload;
-        readonly thread?: UniversalThreadRecord;
-        readonly event?: UniversalThreadEvent;
-      },
-      // The signed envelope's sender, already bound to the mailbox it came from.
+    type RelayMsgShape = {
+      readonly type?: string;
+      readonly profile?: SubstrateProfileRecord;
+      readonly sealedChat?: SealedChatEnvelopePayload;
+      readonly thread?: UniversalThreadRecord;
+      readonly event?: UniversalThreadEvent;
+      readonly helperRevocation?: SignedHelperRevocation;
+      readonly helperAuthorization?: SignedHelperAuthorization;
+    };
+
+    interface UnwrappedEnvelopeItem {
+      readonly msg: RelayMsgShape;
+      readonly envelopeSender: string;
+      readonly envelopeDigest: string;
+      readonly mailbox?: string;
+    }
+
+    const unwrapRelayPayload = async (
+      msg: RelayMsgShape,
       envelopeSender: string,
-    ) => {
-      if (msg?.type === ENCRYPTED_CHAT_SCHEMA || msg?.sealedChat?.schema === ENCRYPTED_CHAT_SCHEMA) {
+      envelopeDigest: string,
+      mailbox: string | undefined,
+      out: UnwrappedEnvelopeItem[],
+      depth = 0,
+    ): Promise<void> => {
+      if (!msg || typeof msg !== 'object' || depth > 3) return;
+      if (msg.type === ENCRYPTED_CHAT_SCHEMA || msg.sealedChat?.schema === ENCRYPTED_CHAT_SCHEMA) {
         const sealed = (msg.sealedChat ?? msg) as SealedChatEnvelopePayload;
         try {
           const opened = await this.getStudioAdapter().tryOpenEncryptedChat(sealed);
-          if (opened) {
-            await ingestRelayPayload(opened as typeof msg, envelopeSender);
+          if (opened && typeof opened === 'object') {
+            await unwrapRelayPayload(opened as RelayMsgShape, envelopeSender, envelopeDigest, mailbox, out, depth + 1);
           }
         } catch {
           // Not addressed to this node
         }
         return;
       }
-      if (msg?.type === HELPER_REVOCATION_SCHEMA && (msg as { helperRevocation?: SignedHelperRevocation }).helperRevocation?.targetPrismId) {
-        const rev = (msg as { helperRevocation: SignedHelperRevocation }).helperRevocation;
+      out.push({ msg, envelopeSender, envelopeDigest, mailbox });
+    };
+
+    type ParseEnvOutcome =
+      | { readonly status: 'ok'; readonly envelope: VerdantEnvelopeV2 }
+      | { readonly status: 'already-seen'; readonly envelope: VerdantEnvelopeV2 }
+      | { readonly status: 'invalid' };
+
+    const parseAndVerifyEnv = async (
+      raw: Uint8Array,
+      expectedDigest: string | undefined,
+      opts: { readonly bypassSeen?: boolean; readonly localSeen: Set<string> },
+    ): Promise<ParseEnvOutcome> => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(raw));
+      } catch {
+        return { status: 'invalid' };
+      }
+      const v = await verifyEnvelopeV2(parsed, { seenNonces: new Set() });
+      if (!v.ok) return { status: 'invalid' };
+      if (expectedDigest && v.envelope.digest !== expectedDigest) {
+        refused.push({
+          eventId: v.envelope.id || expectedDigest,
+          reason: `refused ERR_PREV_DIGEST_MISMATCH: expected ${expectedDigest}, got ${v.envelope.digest}`,
+        });
+        return { status: 'invalid' };
+      }
+      if (opts.bypassSeen) {
+        if (opts.localSeen.has(v.envelope.digest)) {
+          return { status: 'already-seen', envelope: v.envelope };
+        }
+        opts.localSeen.add(v.envelope.digest);
+        return { status: 'ok', envelope: v.envelope };
+      }
+      if (this.seenIpnsEnvelopeDigests.has(v.envelope.digest)) {
+        return { status: 'already-seen', envelope: v.envelope };
+      }
+      this.seenIpnsEnvelopeDigests.add(v.envelope.digest);
+      opts.localSeen.add(v.envelope.digest);
+      return { status: 'ok', envelope: v.envelope };
+    };
+
+    type WalkStepOutcome =
+      | { readonly kind: 'advanced'; readonly envelope: VerdantEnvelopeV2; readonly nextCursor?: McpIpnsPrevLocator }
+      | { readonly kind: 'complete' }
+      | { readonly kind: 'transient-failure'; readonly cursor: McpIpnsPrevLocator; readonly budgetRefused: boolean };
+
+    const walkPrevOneStep = async (
+      cursor: McpIpnsPrevLocator,
+      opts: { readonly bypassSeen?: boolean; readonly localSeen: Set<string> },
+    ): Promise<WalkStepOutcome> => {
+      if (!cursor.parts.length) return { kind: 'complete' };
+      if (!opts.bypassSeen && cursor.digest && this.seenIpnsEnvelopeDigests.has(cursor.digest)) {
+        return { kind: 'complete' };
+      }
+      if (opts.bypassSeen && cursor.digest && opts.localSeen.has(cursor.digest)) {
+        return { kind: 'complete' };
+      }
+      try {
+        const chunks: Uint8Array[] = [];
+        for (const part of cursor.parts) {
+          const pRes = await fetchVerifiedRecord(part.ipns, false);
+          if (!pRes.ok) {
+            return { kind: 'transient-failure', cursor, budgetRefused: Boolean(pRes.budgetRefused) };
+          }
+          const pSha = await sha256Hex(pRes.embeddedBytes);
+          if (pRes.embeddedBytes.byteLength !== part.bytes || pSha !== part.sha256) {
+            return { kind: 'transient-failure', cursor, budgetRefused: false };
+          }
+          chunks.push(pRes.embeddedBytes);
+        }
+        const whole = new Uint8Array(chunks.reduce((s, c) => s + c.byteLength, 0));
+        let off = 0;
+        for (const c of chunks) {
+          whole.set(c, off);
+          off += c.byteLength;
+        }
+        if (cursor.sha256 && (await sha256Hex(whole)) !== cursor.sha256) {
+          return { kind: 'transient-failure', cursor, budgetRefused: false };
+        }
+        const parsed = await parseAndVerifyEnv(whole, cursor.digest, opts);
+        if (parsed.status === 'already-seen' || parsed.status === 'invalid') {
+          return { kind: 'complete' };
+        }
+        return {
+          kind: 'advanced',
+          envelope: parsed.envelope,
+          nextCursor: extractPrevLocator(parsed.envelope),
+        };
+      } catch {
+        return { kind: 'transient-failure', cursor, budgetRefused: false };
+      }
+    };
+
+    const pollSingleMailbox = async (
+      mb: string,
+      opts?: { readonly bypassSeen?: boolean; readonly maxDepth?: number },
+    ): Promise<VerdantEnvelopeV2[]> => {
+      const localSeen = new Set<string>();
+      const effectiveMaxDepth = opts?.maxDepth ?? maxPrevDepth;
+      let remainingDepth = effectiveMaxDepth;
+      const headCollected: VerdantEnvelopeV2[] = [];
+      const resumedCollected: VerdantEnvelopeV2[] = [];
+
+      const headRes = await fetchVerifiedRecord(mb, true);
+      if (!headRes.ok && headRes.budgetRefused) {
+        return [];
+      }
+
+      const existingCp = this.mailboxCheckpoints.get(mb);
+      const hadPriorUnresolved = (existingCp?.unresolvedPredecessors.length ?? 0) > 0;
+      if (!headRes.ok && !hadPriorUnresolved) {
+        return [];
+      }
+
+      const cp = !opts?.bypassSeen ? this.getOrCreateMailboxCheckpoint(mb) : undefined;
+      let headCursor: McpIpnsPrevLocator | undefined;
+      let headIsFresh = false;
+      let budgetRefused = false;
+
+      if (headRes.ok) {
+        const headParsed = await parseAndVerifyEnv(headRes.embeddedBytes, undefined, {
+          bypassSeen: opts?.bypassSeen,
+          localSeen,
+        });
+        if (headParsed.status === 'ok') {
+          headIsFresh = true;
+          headCollected.push(headParsed.envelope);
+          headCursor = extractPrevLocator(headParsed.envelope);
+          if (cp) {
+            const seqAllowsAdvance =
+              headRes.sequence === undefined ||
+              cp.latestHeadSeq === undefined ||
+              headRes.sequence >= cp.latestHeadSeq;
+            if (seqAllowsAdvance) {
+              cp.latestHeadDigest = headParsed.envelope.digest;
+              if (headRes.sequence !== undefined) cp.latestHeadSeq = headRes.sequence;
+            }
+            cp.seenAboveGapDigests.add(headParsed.envelope.digest);
+            syncStateDirty = true;
+          }
+        }
+      }
+
+      // Copy existing parked gaps so a signed unlink (no `prev` on head) can NEVER erase known missing work.
+      const resumeQueue: McpIpnsPrevLocator[] = !opts?.bypassSeen && cp ? [...cp.unresolvedPredecessors] : [];
+      const failedThisPoll: McpIpnsPrevLocator[] = [];
+
+      const stepResumeQueue = async (stepLimit: number): Promise<number> => {
+        let used = 0;
+        while (resumeQueue.length > 0 && used < stepLimit && !budgetRefused) {
+          const cur = resumeQueue.shift()!;
+          if (cur.digest && this.seenIpnsEnvelopeDigests.has(cur.digest)) {
+            syncStateDirty = true;
+            continue;
+          }
+          used += 1;
+          const outcome = await walkPrevOneStep(cur, { bypassSeen: false, localSeen });
+          if (outcome.kind === 'advanced') {
+            resumedCollected.push(outcome.envelope);
+            resumedPeersSet.add(mb);
+            if (cp) cp.seenAboveGapDigests.add(outcome.envelope.digest);
+            if (outcome.nextCursor && !(outcome.nextCursor.digest && this.seenIpnsEnvelopeDigests.has(outcome.nextCursor.digest))) {
+              resumeQueue.push(outcome.nextCursor);
+            }
+            syncStateDirty = true;
+          } else if (outcome.kind === 'transient-failure') {
+            // Rotate failed predecessor behind healthy parked paths to guarantee fair servicing.
+            failedThisPoll.push(outcome.cursor);
+            if (outcome.budgetRefused) {
+              budgetRefused = true;
+              break;
+            }
+          } else {
+            syncStateDirty = true;
+          }
+        }
+        return used;
+      };
+
+      const stepHeadCursor = async (stepLimit: number): Promise<number> => {
+        let used = 0;
+        while (headCursor && used < stepLimit && !budgetRefused) {
+          if (!opts?.bypassSeen && headCursor.digest && this.seenIpnsEnvelopeDigests.has(headCursor.digest)) {
+            headCursor = undefined;
+            break;
+          }
+          if (opts?.bypassSeen && headCursor.digest && localSeen.has(headCursor.digest)) {
+            headCursor = undefined;
+            break;
+          }
+          used += 1;
+          const outcome = await walkPrevOneStep(headCursor, { bypassSeen: opts?.bypassSeen, localSeen });
+          if (outcome.kind === 'advanced') {
+            headCollected.push(outcome.envelope);
+            if (cp) cp.seenAboveGapDigests.add(outcome.envelope.digest);
+            headCursor = outcome.nextCursor;
+            syncStateDirty = true;
+          } else if (outcome.kind === 'transient-failure') {
+            if (outcome.budgetRefused) budgetRefused = true;
+            break;
+          } else {
+            headCursor = undefined;
+            break;
+          }
+        }
+        return used;
+      };
+
+      const headNeedsWork = (): boolean =>
+        Boolean(
+          headCursor &&
+            (opts?.bypassSeen
+              ? !(headCursor.digest && localSeen.has(headCursor.digest))
+              : !(headCursor.digest && this.seenIpnsEnvelopeDigests.has(headCursor.digest))),
+        );
+
+      if (opts?.bypassSeen) {
+        await stepHeadCursor(remainingDepth);
+      } else if (!Number.isFinite(remainingDepth)) {
+        if (headNeedsWork()) await stepHeadCursor(Number.POSITIVE_INFINITY);
+        if (!budgetRefused && resumeQueue.length > 0) await stepResumeQueue(Number.POSITIVE_INFINITY);
+      } else if (remainingDepth > 0) {
+        if (resumeQueue.length > 0 && headNeedsWork()) {
+          // Fairly split bounded work budget so continuous fresh heads can never starve parked predecessors.
+          const resumeShare = Math.max(1, Math.ceil(remainingDepth / 2));
+          const usedByResume = await stepResumeQueue(resumeShare);
+          remainingDepth = Math.max(0, remainingDepth - usedByResume);
+          if (!budgetRefused && remainingDepth > 0 && headNeedsWork()) {
+            const usedByHead = await stepHeadCursor(remainingDepth);
+            remainingDepth = Math.max(0, remainingDepth - usedByHead);
+          }
+          if (!budgetRefused && remainingDepth > 0 && resumeQueue.length > 0) {
+            const extraResume = await stepResumeQueue(remainingDepth);
+            remainingDepth = Math.max(0, remainingDepth - extraResume);
+          }
+        } else if (resumeQueue.length > 0) {
+          const usedByResume = await stepResumeQueue(remainingDepth);
+          remainingDepth = Math.max(0, remainingDepth - usedByResume);
+        } else if (headNeedsWork()) {
+          const usedByHead = await stepHeadCursor(remainingDepth);
+          remainingDepth = Math.max(0, remainingDepth - usedByHead);
+        }
+      }
+
+      if (!opts?.bypassSeen && cp) {
+        if (headCursor?.digest && this.seenIpnsEnvelopeDigests.has(headCursor.digest)) {
+          headCursor = undefined;
+        }
+        let nextUnresolved = dedupePrevLocators([
+          ...resumeQueue,
+          ...(headCursor ? [headCursor] : []),
+          ...failedThisPoll,
+        ]).filter((loc) => !(loc.digest && this.seenIpnsEnvelopeDigests.has(loc.digest)));
+
+        if (nextUnresolved.length > this.maxUnresolvedPredecessorsPerPeer) {
+          const dropped = nextUnresolved.length - this.maxUnresolvedPredecessorsPerPeer;
+          nextUnresolved = nextUnresolved.slice(0, this.maxUnresolvedPredecessorsPerPeer);
+          cp.coverageTruncated = true;
+          this.emitLogAlert('warning', 'verdant.sync', {
+            code: 'ERR_SYNC_COVERAGE_TRUNCATED',
+            uri: `verdant://mailbox/${mb}`,
+            mailbox: mb,
+            retained: nextUnresolved.length,
+            dropped,
+            reason: `unresolved predecessor storage budget (${this.maxUnresolvedPredecessorsPerPeer}) reached for ${mb}`,
+          });
+        }
+
+        const prevKeys = cp.unresolvedPredecessors.map(ipnsPrevLocatorKey).join(',');
+        const nextKeys = nextUnresolved.map(ipnsPrevLocatorKey).join(',');
+        if (prevKeys !== nextKeys) syncStateDirty = true;
+        cp.unresolvedPredecessors = nextUnresolved;
+
+        // Compact seenAboveGapDigests ONLY once every unresolved predecessor is durably resolved and
+        // represented by `contiguousDigest`.
+        if (cp.unresolvedPredecessors.length === 0) {
+          if ((headIsFresh || hadPriorUnresolved) && cp.latestHeadDigest) {
+            cp.contiguousDigest = cp.latestHeadDigest;
+            if (cp.latestHeadSeq !== undefined) {
+              cp.contiguousSeq = Math.max(cp.contiguousSeq ?? 0, cp.latestHeadSeq);
+            }
+            cp.seenAboveGapDigests.clear();
+            syncStateDirty = true;
+          }
+        } else if (cp.seenAboveGapDigests.size > this.maxSeenAboveGapPerPeer) {
+          const keep = Array.from(cp.seenAboveGapDigests).slice(-this.maxSeenAboveGapPerPeer);
+          if (cp.latestHeadDigest && !keep.includes(cp.latestHeadDigest)) {
+            keep[keep.length - 1] = cp.latestHeadDigest;
+          }
+          cp.seenAboveGapDigests = new Set(keep);
+          cp.coverageTruncated = true;
+          syncStateDirty = true;
+          this.emitLogAlert('warning', 'verdant.sync', {
+            code: 'ERR_SYNC_COVERAGE_TRUNCATED',
+            uri: `verdant://mailbox/${mb}`,
+            mailbox: mb,
+            retained: cp.seenAboveGapDigests.size,
+            reason: `seen-above-gap storage budget (${this.maxSeenAboveGapPerPeer}) reached for ${mb}`,
+          });
+        }
+      }
+
+      // Deliver oldest -> newest within both head and resumed segments.
+      headCollected.reverse();
+      resumedCollected.reverse();
+      return [...resumedCollected, ...headCollected];
+    };
+
+    const epochDriftDetectedInSync = new Set<string>(options?.recoveryThreadIds ?? []);
+    const rosterMismatchHintThreads = new Set<string>();
+
+    interface DeferredThreadRecordItem {
+      readonly msg: { readonly type: 'verdant/thread-created/1' | 'verdant/thread-updated/1'; readonly thread: UniversalThreadRecord };
+      readonly envelopeSender: string;
+      readonly envelopeDigest: string;
+      readonly mailbox?: string;
+      readonly reason: string;
+    }
+    interface DeferredThreadEventItem {
+      readonly event: UniversalThreadEvent;
+      readonly envelopeSender: string;
+      readonly envelopeDigest: string;
+      readonly mailbox?: string;
+      readonly reason: string;
+    }
+
+    let deferredThreadRecords: DeferredThreadRecordItem[] = [];
+    let deferredThreadEvents: DeferredThreadEventItem[] = [];
+
+    const ingestUnwrappedBatch = async (
+      batch: readonly UnwrappedEnvelopeItem[],
+      opts?: { readonly skipEvents?: boolean },
+    ): Promise<{ readonly rosterAdvanced: boolean }> => {
+      let rosterAdvanced = false;
+      const revocations: UnwrappedEnvelopeItem[] = [];
+      const authorizations: UnwrappedEnvelopeItem[] = [];
+      const profiles: UnwrappedEnvelopeItem[] = [];
+      const threadRecords: Array<{
+        readonly msg: { readonly type: 'verdant/thread-created/1' | 'verdant/thread-updated/1'; readonly thread: UniversalThreadRecord };
+        readonly envelopeSender: string;
+        readonly envelopeDigest: string;
+        readonly mailbox?: string;
+      }> = [];
+      const threadEvents: Array<{
+        readonly event: UniversalThreadEvent;
+        readonly envelopeSender: string;
+        readonly envelopeDigest: string;
+        readonly mailbox?: string;
+      }> = [];
+
+      for (const item of batch) {
+        const { msg } = item;
+        if (msg.type === HELPER_REVOCATION_SCHEMA && msg.helperRevocation?.targetPrismId) {
+          revocations.push(item);
+        } else if (msg.type === HELPER_AUTHORIZATION_SCHEMA && msg.helperAuthorization?.helperPrismId) {
+          authorizations.push(item);
+        } else if (msg.type === SUBSTRATE_PROFILE_SCHEMA && msg.profile?.prismId) {
+          profiles.push(item);
+        } else if (
+          (msg.type === 'verdant/thread-created/1' || msg.type === 'verdant/thread-updated/1') &&
+          msg.thread?.id
+        ) {
+          threadRecords.push({
+            msg: { type: msg.type, thread: msg.thread },
+            envelopeSender: item.envelopeSender,
+            envelopeDigest: item.envelopeDigest,
+            mailbox: item.mailbox,
+          });
+        } else if (!opts?.skipEvents && msg.type === 'verdant/thread-event/1' && msg.event?.threadId) {
+          threadEvents.push({
+            event: msg.event,
+            envelopeSender: item.envelopeSender,
+            envelopeDigest: item.envelopeDigest,
+            mailbox: item.mailbox,
+          });
+        }
+      }
+
+      // Stage 1: helper revocations -> helper authorizations -> substrate profiles
+      for (const item of revocations) {
+        const rev = item.msg.helperRevocation!;
         const trustedOwners = this.trustedOwnerKeysForHelpers();
         const verdict = await verifyHelperRevocation({ revocation: rev, trustedOwnerKeys: trustedOwners });
         if (!verdict.ok) {
           refused.push({ eventId: `revocation:${rev.targetPrismId}`, reason: verdict.reason });
-          return;
+          continue;
         }
         this.recordVerifiedHelperRevocation(rev);
         ingested += 1;
-        return;
       }
-      if (msg?.type === HELPER_AUTHORIZATION_SCHEMA && (msg as { helperAuthorization?: SignedHelperAuthorization }).helperAuthorization?.helperPrismId) {
-        const authz = (msg as { helperAuthorization: SignedHelperAuthorization }).helperAuthorization;
+
+      for (const item of authorizations) {
+        const authz = item.msg.helperAuthorization!;
         const trustedOwners = this.trustedOwnerKeysForHelpers();
         const matchingOwner = trustedOwners.find(
           (k) => k.x === authz.ownerPublicKeyJwk?.x && k.y === authz.ownerPublicKeyJwk?.y,
@@ -1871,75 +2859,147 @@ export class VerdantMcpRuntime {
         });
         if (!verdict.ok) {
           refused.push({ eventId: `authz:${authz.helperPrismId}`, reason: verdict.reason });
-          return;
+          continue;
         }
         this.recordVerifiedHelperAuthorization(authz);
         ingested += 1;
-        return;
       }
-      if (msg?.type === SUBSTRATE_PROFILE_SCHEMA && msg.profile?.prismId) {
-        if (this.getRevokedHelperPrismIds().has(msg.profile.prismId)) {
+
+      for (const item of profiles) {
+        const prof = item.msg.profile!;
+        if (item.envelopeSender !== prof.prismId) {
           refused.push({
-            eventId: `profile:${msg.profile.prismId}`,
-            reason: `refused ERR_HELPER_REVOKED: profile for revoked helper ${msg.profile.prismId}`,
+            eventId: `profile:${prof.prismId}`,
+            reason: `refused ERR_SPOOFED_PROFILE: envelope sender ${item.envelopeSender} does not match profile ${prof.prismId}`,
           });
-          return;
+          continue;
         }
-        this.getStudioAdapter().storePeerProfile(msg.profile);
-        return;
+        if (this.getRevokedHelperPrismIds().has(prof.prismId)) {
+          refused.push({
+            eventId: `profile:${prof.prismId}`,
+            reason: `refused ERR_HELPER_REVOKED: profile for revoked helper ${prof.prismId}`,
+          });
+          continue;
+        }
+        this.getStudioAdapter().storePeerProfile(prof);
       }
-      if (
-        (msg?.type === 'verdant/thread-created/1' || msg?.type === 'verdant/thread-updated/1') &&
-        msg.thread?.id
-      ) {
-        const p = join(this.threadsDir, `${msg.thread.id}.json`);
-        // Membership changes only from an authorized owner/member, and never involving a revoked helper
-        // (LexLean: non_owner_cannot_mutate_roster, revoked_target_never_readmitted).
-        const held = existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as UniversalThreadRecord) : undefined;
-        const refusal = threadRecordRefusal(held, msg.thread, envelopeSender, this.getRevokedHelperPrismIds());
-        if (refusal) {
-          refused.push({
-            eventId: `thread:${msg.thread.id}`,
-            reason: refusal,
-          });
-          return;
-        }
-        if (!existsSync(p)) {
-          writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
-          this.emitResourcesListChanged(`thread-discovered:${msg.thread.id}`);
-          ingested += 1;
-        } else if (msg.type === 'verdant/thread-updated/1') {
-          try {
-            const cur = JSON.parse(readFileSync(p, 'utf8')) as UniversalThreadRecord;
-            if (
-              msg.thread.mlsEpoch > cur.mlsEpoch ||
-              (msg.thread.mlsEpoch === cur.mlsEpoch && msg.thread.updatedAt >= cur.updatedAt)
-            ) {
-              writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
-              ingested += 1;
+
+      // Stage 2: thread-created / thread-updated sorted by epoch asc, with fixed-point convergence across mailboxes
+      const combinedRecords = [
+        ...deferredThreadRecords.map((d) => ({
+          msg: d.msg,
+          envelopeSender: d.envelopeSender,
+          envelopeDigest: d.envelopeDigest,
+          mailbox: d.mailbox,
+        })),
+        ...threadRecords,
+      ];
+      combinedRecords.sort((a, b) =>
+        a.msg.thread.mlsEpoch !== b.msg.thread.mlsEpoch
+          ? a.msg.thread.mlsEpoch - b.msg.thread.mlsEpoch
+          : a.msg.thread.updatedAt.localeCompare(b.msg.thread.updatedAt),
+      );
+      deferredThreadRecords = [];
+
+      let pendingRecords = combinedRecords;
+      for (let iter = 0; iter < 6 && pendingRecords.length > 0; iter += 1) {
+        let iterProgress = false;
+        const nextDeferred: DeferredThreadRecordItem[] = [];
+        for (const rec of pendingRecords) {
+          const { msg, envelopeSender } = rec;
+          const p = join(this.threadsDir, `${msg.thread.id}.json`);
+          const held = existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as UniversalThreadRecord) : undefined;
+          const refusal = threadRecordRefusal(held, msg.thread, envelopeSender, this.getRevokedHelperPrismIds());
+          if (refusal) {
+            if (/ERR_SPOOFED_THREAD_MEMBERSHIP/.test(refusal)) {
+              if (held && msg.thread.mlsEpoch > held.mlsEpoch) {
+                rosterMismatchHintThreads.add(msg.thread.id);
+              }
+              nextDeferred.push({ ...rec, reason: refusal });
+            } else {
+              refused.push({ eventId: `thread:${msg.thread.id}`, reason: refusal });
             }
-          } catch {
+            continue;
+          }
+          if (!existsSync(p)) {
             writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
+            this.emitResourcesListChanged(`thread-discovered:${msg.thread.id}`);
+            this.reconcileEpochDriftAfterThreadUpdate(msg.thread);
             ingested += 1;
+            iterProgress = true;
+            rosterAdvanced = true;
+          } else if (msg.type === 'verdant/thread-updated/1') {
+            try {
+              const cur = JSON.parse(readFileSync(p, 'utf8')) as UniversalThreadRecord;
+              if (
+                msg.thread.mlsEpoch > cur.mlsEpoch ||
+                (msg.thread.mlsEpoch === cur.mlsEpoch && msg.thread.updatedAt >= cur.updatedAt)
+              ) {
+                writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
+                this.reconcileEpochDriftAfterThreadUpdate(msg.thread);
+                ingested += 1;
+                iterProgress = true;
+                rosterAdvanced = true;
+              }
+            } catch {
+              writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
+              this.reconcileEpochDriftAfterThreadUpdate(msg.thread);
+              ingested += 1;
+              iterProgress = true;
+              rosterAdvanced = true;
+            }
           }
         }
-      } else if (msg?.type === 'verdant/thread-event/1' && msg.event?.threadId) {
-        if (this.getRevokedHelperPrismIds().has(msg.event.senderPrismId)) {
+        deferredThreadRecords = nextDeferred;
+        if (!iterProgress) break;
+        pendingRecords = nextDeferred.map((d) => ({
+          msg: d.msg,
+          envelopeSender: d.envelopeSender,
+          envelopeDigest: d.envelopeDigest,
+          mailbox: d.mailbox,
+        }));
+      }
+
+      // Stage 3: thread-events sorted chronologically (including any previously deferred events if roster advanced)
+      const combinedEvents = [
+        ...(rosterAdvanced || !opts?.skipEvents
+          ? deferredThreadEvents.map((d) => ({
+              event: d.event,
+              envelopeSender: d.envelopeSender,
+              envelopeDigest: d.envelopeDigest,
+              mailbox: d.mailbox,
+            }))
+          : []),
+        ...threadEvents,
+      ];
+      if (rosterAdvanced || !opts?.skipEvents) {
+        deferredThreadEvents = [];
+      }
+      combinedEvents.sort((a, b) =>
+        a.event.at < b.event.at
+          ? -1
+          : a.event.at > b.event.at
+            ? 1
+            : a.event.id < b.event.id
+              ? -1
+              : a.event.id > b.event.id
+                ? 1
+                : 0,
+      );
+
+      for (const item of combinedEvents) {
+        const ev = item.event;
+        if (this.getRevokedHelperPrismIds().has(ev.senderPrismId)) {
           refused.push({
-            eventId: msg.event.id ?? 'event',
-            reason: `refused ERR_HELPER_REVOKED: sender ${msg.event.senderPrismId} is revoked`,
+            eventId: ev.id ?? 'event',
+            reason: `refused ERR_HELPER_REVOKED: sender ${ev.senderPrismId} is revoked`,
           });
-          return;
+          continue;
         }
-        const thrPath = join(this.threadsDir, `${msg.event.threadId}.json`);
+        const thrPath = join(this.threadsDir, `${ev.threadId}.json`);
         let threadRec = existsSync(thrPath)
           ? (JSON.parse(readFileSync(thrPath, 'utf8')) as UniversalThreadRecord)
           : undefined;
-        // Two-pass discovery (as VerdantUI's StitchSync): an active thread is joined from a signed thread-event even
-        // when its thread-created record is out of reach, and a sender missing from the participant list is added. The
-        // event is verified (digest, deterministic id, P-256 signature) against that candidate record BEFORE anything
-        // is written, so an unverified event never materializes a thread or a participant.
-        const ev = msg.event;
         let candidate: UniversalThreadRecord;
         if (!threadRec) {
           const participants: ThreadParticipant[] = [
@@ -1949,8 +3009,7 @@ export class VerdantMcpRuntime {
           candidate = {
             schema: 'verdant/universal-thread/1',
             id: ev.threadId,
-            title:
-              ev.threadId,
+            title: ev.threadId,
             cardinality: 'multi-party',
             mlsEpoch: Math.max(1, Number(ev.mlsEpoch) || 1),
             participants,
@@ -1967,134 +3026,209 @@ export class VerdantMcpRuntime {
           pinnedKeys: new Map(),
         });
         if (!verdict.ok) {
-          refused.push({
-            eventId: ev.id || 'unknown',
-            reason: verdict.reason ?? 'refused: IPNS thread event failed verification',
-          });
-          return;
+          const reason = verdict.reason ?? 'refused: IPNS thread event failed verification';
+          if (threadRec && /not a member/i.test(reason) && Number.isFinite(ev.mlsEpoch) && ev.mlsEpoch > threadRec.mlsEpoch) {
+            rosterMismatchHintThreads.add(ev.threadId);
+            deferredThreadEvents.push({ ...item, reason });
+          } else {
+            refused.push({ eventId: ev.id || 'unknown', reason });
+          }
+          continue;
         }
         if (candidate !== threadRec) {
           writeFileSync(thrPath, `${JSON.stringify(candidate, null, 2)}\n`);
           if (!threadRec) this.emitResourcesListChanged(`thread-discovered:${ev.threadId}`);
           threadRec = candidate;
+        } else if (threadRec && verdict.epochDrift) {
+          const drift = detectThreadEpochDrift(threadRec, ev);
+          if (drift) {
+            this.recordThreadEpochDrift(drift);
+            epochDriftDetectedInSync.add(ev.threadId);
+          }
         }
-        const beforeCount = this.readThreadEvents(msg.event.threadId).length;
-        this.appendThreadEvent(msg.event.threadId, msg.event);
-        if (this.readThreadEvents(msg.event.threadId).length > beforeCount) {
+        const beforeCount = this.readThreadEvents(ev.threadId).length;
+        this.appendThreadEvent(ev.threadId, ev);
+        if (this.readThreadEvents(ev.threadId).length > beforeCount) {
           ingested += 1;
         }
       }
+
+      return { rosterAdvanced };
     };
 
-    for (const mb of ordered) {
-      try {
-        const head = await fetchVerifiedRecord(mb, true);
-        if (!head?.embeddedBytes) continue;
-        const collected: VerdantEnvelopeV2[] = [];
-        const anchorOwner: string | undefined = undefined;
-        const parseAndVerifyEnv = async (raw: Uint8Array): Promise<VerdantEnvelopeV2 | null> => {
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(new TextDecoder().decode(raw));
-          } catch {
-            return null;
+    const collectAndIngestMailboxes = async (
+      mailboxesToPoll: readonly string[],
+      opts?: { readonly bypassSeen?: boolean; readonly maxDepth?: number; readonly includeUnresolved?: boolean; readonly skipEvents?: boolean },
+    ): Promise<{ readonly rosterAdvanced: boolean }> => {
+      const unwrapped: UnwrappedEnvelopeItem[] = [];
+      for (const mb of mailboxesToPoll) {
+        try {
+          const envelopes = await pollSingleMailbox(mb, {
+            bypassSeen: opts?.bypassSeen,
+            maxDepth: opts?.maxDepth,
+          });
+          for (const env of envelopes) {
+            const relayPayload = await resolveRelayPayload<RelayMsgShape>(
+              env,
+              this.delegatedRoutingUrl,
+              hostPartFetch,
+              IPNS_READ_VIA_HOST,
+            );
+            if (relayPayload && typeof relayPayload === 'object') {
+              await unwrapRelayPayload(relayPayload, env.senderPrismId, env.digest, mb, unwrapped);
+            } else if (!opts?.bypassSeen && (env.payload as { relayPayloadRef?: unknown } | undefined)?.relayPayloadRef) {
+              // Parts not readable yet: kept, so a newer head never buries it (receive-liveness gate).
+              this.unresolvedIpnsEnvelopes.set(env.digest, env);
+            }
           }
-          const v = await verifyEnvelopeV2(parsed, { seenNonces: new Set() });
-          if (!v.ok) return null;
-          // An anchored mailbox speaks only for its own Prism ID.
-          if (anchorOwner && v.envelope.senderPrismId !== anchorOwner) return null;
-          if (this.seenIpnsEnvelopeDigests.has(v.envelope.digest)) return null;
-          this.seenIpnsEnvelopeDigests.add(v.envelope.digest);
-          return v.envelope;
-        };
-
-        const headEnv = await parseAndVerifyEnv(head.embeddedBytes);
-        if (!headEnv) continue;
-        collected.push(headEnv);
-
-        // Walk `prev` chain to recover earlier thread-created / thread-event envelopes
-        let cursor = (headEnv.payload as {
-          prev?: {
-            readonly sha256?: string;
-            readonly digest?: string;
-            readonly parts?: ReadonlyArray<{ readonly ipns: string; readonly bytes: number; readonly sha256: string }>;
-          };
-        })?.prev;
-        let depth = 0;
-        while (cursor?.parts?.length && depth < maxPrevDepth) {
-          if (cursor.digest && this.seenIpnsEnvelopeDigests.has(cursor.digest)) break;
-          depth += 1;
+        } catch {
+          // Offline tolerance per peer
+        }
+      }
+      if (opts?.includeUnresolved) {
+        for (const [digest, env] of [...this.unresolvedIpnsEnvelopes]) {
           try {
-            const chunks: Uint8Array[] = [];
-            let okParts = true;
-            for (const part of cursor.parts) {
-              const pDec = await fetchVerifiedRecord(part.ipns);
-              if (!pDec?.embeddedBytes) {
-                okParts = false;
-                break;
-              }
-              const pSha = await sha256Hex(pDec.embeddedBytes);
-              if (pDec.embeddedBytes.byteLength !== part.bytes || pSha !== part.sha256) {
-                okParts = false;
-                break;
-              }
-              chunks.push(pDec.embeddedBytes);
+            const relayPayload = await resolveRelayPayload<RelayMsgShape>(
+              env,
+              this.delegatedRoutingUrl,
+              hostPartFetch,
+              IPNS_READ_VIA_HOST,
+            );
+            if (relayPayload && typeof relayPayload === 'object') {
+              this.unresolvedIpnsEnvelopes.delete(digest);
+              await unwrapRelayPayload(relayPayload, env.senderPrismId, env.digest, undefined, unwrapped);
             }
-            if (!okParts) break;
-            const whole = new Uint8Array(chunks.reduce((s, c) => s + c.byteLength, 0));
-            let off = 0;
-            for (const c of chunks) {
-              whole.set(c, off);
-              off += c.byteLength;
-            }
-            if (cursor.sha256 && (await sha256Hex(whole)) !== cursor.sha256) break;
-            const prevEnv = await parseAndVerifyEnv(whole);
-            if (!prevEnv) break;
-            collected.push(prevEnv);
-            cursor = (prevEnv.payload as { prev?: typeof cursor })?.prev;
           } catch {
-            break;
+            // kept for the next sync
           }
         }
+      }
+      return ingestUnwrappedBatch(unwrapped, { skipEvents: opts?.skipEvents });
+    };
 
-        // Apply oldest -> newest so thread-created runs before thread-events
-        collected.reverse();
-        for (const env of collected) {
-          const relayPayload = await resolveRelayPayload<{
-            type?: string;
-            thread?: UniversalThreadRecord;
-            event?: UniversalThreadEvent;
-          }>(env, this.delegatedRoutingUrl, hostPartFetch, IPNS_READ_VIA_HOST);
-          if (relayPayload && typeof relayPayload === 'object') {
-            await ingestRelayPayload(relayPayload, env.senderPrismId);
-          } else if ((env.payload as { relayPayloadRef?: unknown } | undefined)?.relayPayloadRef) {
-            // Parts not readable yet: kept, so a newer head never buries it (receive-liveness gate).
-            this.unresolvedIpnsEnvelopes.set(env.digest, env);
-          }
-        }
-      } catch {
-        // Offline tolerance per peer
+    // Bounded fixed-point discovery loop so newly added participants' mailboxes are polled in the same sync.
+    const polledInThisSync = new Set<string>();
+    for (let pass = 0; pass < maxDiscoveryPasses; pass += 1) {
+      const targets = collectTargetMailboxes().filter((mb) => !polledInThisSync.has(mb));
+      if (targets.length === 0 && pass > 0) break;
+      for (const mb of targets) polledInThisSync.add(mb);
+      await collectAndIngestMailboxes(targets, { includeUnresolved: pass === 0 });
+      const newlyDiscovered = collectTargetMailboxes().filter((mb) => !polledInThisSync.has(mb));
+      if (newlyDiscovered.length === 0) break;
+    }
+
+    // Bounded recovery walk when a verified event carried a higher epoch than our local thread record
+    // (or a higher-epoch membership mismatch hinted a missed thread-updated record).
+    const threadsNeedingRecovery = new Set<string>();
+    for (const tid of epochDriftDetectedInSync) {
+      if (this.getActiveThreadEpochDrift(tid)) threadsNeedingRecovery.add(tid);
+    }
+    for (const tid of rosterMismatchHintThreads) {
+      if (
+        deferredThreadRecords.some((d) => d.msg.thread.id === tid) ||
+        deferredThreadEvents.some((d) => d.event.threadId === tid)
+      ) {
+        threadsNeedingRecovery.add(tid);
       }
     }
-    for (const [digest, env] of [...this.unresolvedIpnsEnvelopes]) {
-      try {
-        const relayPayload = await resolveRelayPayload<{
-          type?: string;
-          thread?: UniversalThreadRecord;
-          event?: UniversalThreadEvent;
-        }>(env, this.delegatedRoutingUrl, hostPartFetch, IPNS_READ_VIA_HOST);
-        if (relayPayload && typeof relayPayload === 'object') {
-          this.unresolvedIpnsEnvelopes.delete(digest);
-          await ingestRelayPayload(relayPayload, env.senderPrismId);
+
+    if (threadsNeedingRecovery.size > 0) {
+      const recoveryMailboxes: string[] = [];
+      const addRec = (mb: string | undefined) => {
+        if (typeof mb === 'string' && mb && mb !== localIpns && !recoveryMailboxes.includes(mb)) {
+          recoveryMailboxes.push(mb);
         }
-      } catch {
-        // kept for the next sync
+      };
+      const profiles = this.getStudioAdapter().readPeerProfilesForFollow();
+      const revoked = this.getRevokedHelperPrismIds();
+      for (const tid of threadsNeedingRecovery) {
+        const thr = this.readThread(tid);
+        if (!thr) continue;
+        // Prioritize human members first (only humans can mutate rosters of human-owned threads).
+        const sortedParticipants = [...thr.participants].sort((a, b) =>
+          a.kind === b.kind ? 0 : a.kind === 'human' ? -1 : 1,
+        );
+        for (const p of sortedParticipants) {
+          if (p.prismId === id.prismId || revoked.has(p.prismId)) continue;
+          const hint = p.ipnsMailbox;
+          const mb =
+            profiles[p.prismId]?.ipnsMailbox ??
+            (typeof hint === 'string' && IPNS_MAILBOX_HINT_RE.test(hint) ? hint : undefined);
+          addRec(mb);
+        }
       }
+      for (const mb of this.followedMailboxes) addRec(mb);
+
+      if (recoveryMailboxes.length > 0) {
+        const recoveryDepth = Number.isFinite(maxPrevDepth)
+          ? Math.min(maxPrevDepth, DEFAULT_RECOVERY_MAX_PREV_DEPTH)
+          : DEFAULT_RECOVERY_MAX_PREV_DEPTH;
+        await collectAndIngestMailboxes(recoveryMailboxes, {
+          bypassSeen: true,
+          maxDepth: recoveryDepth,
+          skipEvents: true,
+        });
+        // If recovery admitted a new member with a mailbox not yet polled in this sync, poll it once.
+        const postRecoveryNew = collectTargetMailboxes().filter((mb) => !polledInThisSync.has(mb));
+        if (postRecoveryNew.length > 0) {
+          for (const mb of postRecoveryNew) polledInThisSync.add(mb);
+          await collectAndIngestMailboxes(postRecoveryNew);
+        }
+      }
+    }
+
+    // Emit final refusals for any deferred records/events that could not converge in this sync.
+    const hasAnyUnresolvedGap = Array.from(this.mailboxCheckpoints.values()).some(
+      (cp) => cp.unresolvedPredecessors.length > 0,
+    );
+    const unmarkIfRecoverable = (digest: string, mailbox: string | undefined, threadId: string) => {
+      if (!hasAnyUnresolvedGap && !this.getActiveThreadEpochDrift(threadId)) return;
+      this.seenIpnsEnvelopeDigests.delete(digest);
+      if (mailbox) {
+        const cp = this.mailboxCheckpoints.get(mailbox);
+        if (cp) {
+          cp.seenAboveGapDigests.delete(digest);
+          if (cp.contiguousDigest) {
+            this.seenIpnsEnvelopeDigests.delete(cp.contiguousDigest);
+            cp.contiguousDigest = undefined;
+            cp.contiguousSeq = undefined;
+          }
+          if (cp.latestHeadDigest) {
+            this.seenIpnsEnvelopeDigests.delete(cp.latestHeadDigest);
+            cp.latestHeadDigest = undefined;
+            cp.latestHeadSeq = undefined;
+          }
+          syncStateDirty = true;
+        }
+      }
+    };
+    for (const d of deferredThreadRecords) {
+      refused.push({ eventId: `thread:${d.msg.thread.id}`, reason: d.reason });
+      unmarkIfRecoverable(d.envelopeDigest, d.mailbox, d.msg.thread.id);
+    }
+    for (const d of deferredThreadEvents) {
+      refused.push({ eventId: d.event.id || 'unknown', reason: d.reason });
+      unmarkIfRecoverable(d.envelopeDigest, d.mailbox, d.event.threadId);
+    }
+
+    if (syncStateDirty) {
+      this.persistSyncState();
     }
 
     // Profiles just ingested may carry the keys a held draft was waiting for.
     await this.retryHeldSends().catch(() => undefined);
-    return { ingested, refused };
+
+    const staleEpochThreads = this.getStaleEpochThreads();
+    const unresolvedCoverageMailboxes = Array.from(this.mailboxCheckpoints.values())
+      .filter((cp) => cp.coverageTruncated)
+      .map((cp) => cp.mailbox);
+    return {
+      ingested,
+      refused,
+      ...(Object.keys(staleEpochThreads).length > 0 ? { staleEpochThreads } : {}),
+      ...(resumedPeersSet.size > 0 ? { resumedPeers: [...resumedPeersSet] } : {}),
+      ...(unresolvedCoverageMailboxes.length > 0 ? { unresolvedCoverageMailboxes } : {}),
+    };
   }
 
   async sendThreadEvent(params: {
@@ -2105,10 +3239,17 @@ export class VerdantMcpRuntime {
     readonly senderOverride?: { readonly prismId: string; readonly kind: ActorKind };
   }): Promise<UniversalThreadEvent> {
     const id = await this.ensureInitialized();
+    this.ensureSyncStateLoaded(id.prismId);
     let thread = this.readThread(params.threadId);
-    if (!thread) {
-      // Discover threads from participants' public IPNS mailboxes before refusing unknown thread!
-      await this.syncFromPublicIpnsMailboxes();
+    const shouldSyncBeforeSend =
+      !thread ||
+      Boolean(this.getActiveThreadEpochDrift(params.threadId)) ||
+      this.hasPendingPredecessorForThread(params.threadId, id.prismId);
+    if (shouldSyncBeforeSend) {
+      // Discover missing threads or reconcile stale rosters / pending predecessor gaps before sealing!
+      await this.syncFromPublicIpnsMailboxes({
+        ...(thread ? { recoveryThreadIds: [params.threadId] } : {}),
+      });
       thread = this.readThread(params.threadId);
     }
     if (!thread) {
@@ -2138,9 +3279,18 @@ export class VerdantMcpRuntime {
       publicKeyJwk: id.publicKeyJwk,
     };
 
+    // PRIMARY: Publish verified thread event to public-IPFS IPNS V2 mailbox (zero ntfy dependency).
+    // When epoch drift remains unresolved after sync, `publishThreadEventToPublicIpns` holds the
+    // draft with `rosterStale: true` and publishes zero ciphertext to the stale roster.
+    await this.publishThreadEventToPublicIpns(id, event, senderPrismId);
+    const heldForStaleRoster = Boolean(
+      this.lastDelivery && this.lastDelivery.state === 'held' && this.lastDelivery.rosterStale,
+    );
+    if (heldForStaleRoster) {
+      return event;
+    }
+
     this.appendThreadEvent(thread.id, event);
-    // PRIMARY: Publish verified thread event to public-IPFS IPNS V2 mailbox (zero ntfy dependency)
-    await this.publishThreadEventToPublicIpns(id, event);
     if (this.streamState?.doc.syncTopic) {
       const relayUrl = this.streamState.doc.stitchRelay ?? '';
       const isRetiredNtfy =
@@ -2432,6 +3582,7 @@ export class VerdantMcpRuntime {
           if (!existsSync(p)) {
             writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
             this.emitResourcesListChanged(`thread-discovered:${msg.thread.id}`);
+            this.reconcileEpochDriftAfterThreadUpdate(msg.thread);
             ingested += 1;
           } else if (msg.type === 'verdant/thread-updated/1') {
             try {
@@ -2441,10 +3592,12 @@ export class VerdantMcpRuntime {
                 (msg.thread.mlsEpoch === cur.mlsEpoch && msg.thread.updatedAt >= cur.updatedAt)
               ) {
                 writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
+                this.reconcileEpochDriftAfterThreadUpdate(msg.thread);
                 ingested += 1;
               }
             } catch {
               writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
+              this.reconcileEpochDriftAfterThreadUpdate(msg.thread);
               ingested += 1;
             }
           }
@@ -2488,6 +3641,10 @@ export class VerdantMcpRuntime {
           }
           if (verdict.keyThumbprint && !pinnedKeys.has(msg.event.senderPrismId)) {
             pinnedKeys.set(msg.event.senderPrismId, verdict.keyThumbprint);
+          }
+          if (threadRec && verdict.epochDrift) {
+            const drift = detectThreadEpochDrift(threadRec, msg.event);
+            if (drift) this.recordThreadEpochDrift(drift);
           }
           this.appendThreadEvent(msg.event.threadId, msg.event);
           ingested += 1;
@@ -2583,11 +3740,19 @@ export class VerdantMcpRuntime {
             (msg.type === 'verdant/thread-created/1' || msg.type === 'verdant/thread-updated/1') &&
             msg.thread?.id
           ) {
-            writeFileSync(
-              join(this.threadsDir, `${msg.thread.id}.json`),
-              `${JSON.stringify(msg.thread, null, 2)}\n`,
-            );
-            this.emitResourcesListChanged(`thread-discovered:${msg.thread.id}`);
+            const revoked = this.getRevokedHelperPrismIds();
+            if (msg.thread.participants.some((part) => revoked.has(part.prismId))) return;
+            const p = join(this.threadsDir, `${msg.thread.id}.json`);
+            const cur = existsSync(p) ? (JSON.parse(readFileSync(p, 'utf8')) as UniversalThreadRecord) : undefined;
+            if (
+              !cur ||
+              msg.thread.mlsEpoch > cur.mlsEpoch ||
+              (msg.thread.mlsEpoch === cur.mlsEpoch && msg.thread.updatedAt >= cur.updatedAt)
+            ) {
+              writeFileSync(p, `${JSON.stringify(msg.thread, null, 2)}\n`);
+              this.reconcileEpochDriftAfterThreadUpdate(msg.thread);
+              if (!cur) this.emitResourcesListChanged(`thread-discovered:${msg.thread.id}`);
+            }
           } else if (msg.type === 'verdant/thread-event/1' && msg.event?.threadId) {
             const threadRec = this.readThread(msg.event.threadId) ?? undefined;
             const verdict = await verifyStitchThreadEvent({
@@ -2596,6 +3761,10 @@ export class VerdantMcpRuntime {
               pinnedKeys: new Map(),
             });
             if (verdict.ok) {
+              if (threadRec && verdict.epochDrift) {
+                const drift = detectThreadEpochDrift(threadRec, msg.event);
+                if (drift) this.recordThreadEpochDrift(drift);
+              }
               this.appendThreadEvent(msg.event.threadId, msg.event);
             }
           }
@@ -3284,7 +4453,19 @@ export class VerdantMcpRuntime {
             body: String(args.body ?? ''),
             data: (args.data as Record<string, unknown> | undefined) ?? undefined,
           });
-          out = { event, ...(this.lastDelivery ? { delivery: this.lastDelivery } : {}) };
+          const delivery = this.getLastDelivery();
+          const isStale = Boolean(delivery && delivery.state === 'held' && delivery.rosterStale);
+          out = {
+            event,
+            ...(delivery ? { delivery } : {}),
+            ...(isStale && delivery && delivery.state === 'held'
+              ? {
+                  rosterStale: true,
+                  code: delivery.code ?? 'ERR_STALE_THREAD_EPOCH',
+                  warning: delivery.reason,
+                }
+              : {}),
+          };
           break;
         }
         case 'verdant_thread_poll': {

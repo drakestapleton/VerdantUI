@@ -4,7 +4,9 @@ import { createPrismIdentity, type PrismInstanceIdentity } from './stitchKernelC
 import { blake3Digest, canonicalJson } from './studioGeneratorCatalog';
 import {
   VerdantStitchSyncClient,
+  detectThreadEpochDrift,
   threadRecordRefusal,
+  verifyStitchThreadEvent,
   type StitchThread,
   type StitchThreadEvent,
 } from './verdantStitchSync';
@@ -358,5 +360,102 @@ describe('VerdantStitchSyncClient live updates', () => {
     c.peerProfilesMap.set('prism:stranger', { prismId: 'prism:stranger', ipnsMailbox: 'k51strangermailbox' });
     await c.pollIpnsMailboxesNow().catch(() => 0);
     assert.deepEqual(polled, ['k51friendmailbox']);
+  });
+
+  it('flags verified inbound epoch drift, refuses stale outbound sendEvent until reconciled, and resists non-member epoch spoofing', async () => {
+    const alice = await createPrismIdentity({ slug: 'alice', carrier: 'browser' });
+    const bob = await createPrismIdentity({ slug: 'bob', carrier: 'browser' });
+    const mallory = await createPrismIdentity({ slug: 'mallory', carrier: 'browser' });
+
+    const client = new VerdantStitchSyncClient();
+    const c = client as unknown as {
+      identity: PrismInstanceIdentity;
+      activeConfig: { ipnsPeerMailboxes?: readonly string[] } | null;
+      ipnsMailbox: {
+        setReadGateways(): void;
+        getLocalIpnsName(): string | null;
+        pollPeerMailbox(): Promise<{ headSeq: number; envelopes: unknown[] }>;
+        retryUnresolvedRelayPayloads(): Promise<unknown[]>;
+      };
+    };
+    c.identity = bob;
+    c.activeConfig = { ipnsPeerMailboxes: ['k51qzi5uqu5dpeer00000000000000000000000000000000000000000000000'] };
+    let pollCalls = 0;
+    c.ipnsMailbox = {
+      setReadGateways() {},
+      getLocalIpnsName: () => null,
+      pollPeerMailbox: async () => {
+        pollCalls += 1;
+        return { headSeq: 0, envelopes: [] };
+      },
+      retryUnresolvedRelayPayloads: async () => [],
+    };
+
+    const thrEpoch1: StitchThread = {
+      schema: 'verdant/universal-thread/1',
+      id: 'thr-drift-unit',
+      title: 'Drift Unit Thread',
+      cardinality: 'dyadic',
+      mlsEpoch: 1,
+      participants: [
+        { prismId: alice.prismId, kind: 'human', label: 'Alice' },
+        { prismId: bob.prismId, kind: 'human', label: 'Bob' },
+      ],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    await client.ingestRelayMessage({ type: 'verdant/thread-created/1', thread: thrEpoch1 });
+
+    // Non-member Mallory with mlsEpoch=99 -> refused and NEVER poisons staleEpochThreads!
+    const malloryEv = await signTestEvent(mallory, {
+      threadId: thrEpoch1.id,
+      mlsEpoch: 99,
+      body: 'spoofed epoch 99',
+    });
+    const malloryRes = await client.ingestRelayMessage({ type: 'verdant/thread-event/1', event: malloryEv });
+    assert.equal(malloryRes.accepted, false);
+    assert.equal(client.getSnapshot().staleEpochThreads?.[thrEpoch1.id], undefined);
+
+    // Verified member Alice sends at mlsEpoch=3 while local thread is at epoch 1 -> flagged!
+    const aliceEpoch3 = await signTestEvent(alice, {
+      threadId: thrEpoch1.id,
+      mlsEpoch: 3,
+      body: 'message from epoch 3',
+    });
+    const verdict = await verifyStitchThreadEvent({
+      event: aliceEpoch3,
+      thread: thrEpoch1,
+      pinnedKeys: new Map(),
+    });
+    assert.equal(verdict.ok, true);
+    assert.deepEqual(verdict.epochDrift, { localEpoch: 1, observedEpoch: 3 });
+    assert.equal(detectThreadEpochDrift(thrEpoch1, aliceEpoch3)?.observedEpoch, 3);
+
+    const ingestRes = await client.ingestRelayMessage({ type: 'verdant/thread-event/1', event: aliceEpoch3 });
+    assert.equal(ingestRes.accepted, true);
+    assert.equal(client.getSnapshot().staleEpochThreads?.[thrEpoch1.id]?.localEpoch, 1);
+    assert.equal(client.getSnapshot().staleEpochThreads?.[thrEpoch1.id]?.observedEpoch, 3);
+
+    // sendEvent refuses with ERR_STALE_THREAD_EPOCH while stale (after attempting a bounded sync)!
+    const blocked = await client.sendEvent({
+      threadId: thrEpoch1.id,
+      kind: 'message',
+      body: 'must refuse stale send',
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.rosterStale, true);
+    assert.match(blocked.error ?? '', /ERR_STALE_THREAD_EPOCH/);
+    assert.ok(pollCalls >= 1, 'sendEvent must attempt bounded IPNS resync before refusing stale epoch');
+
+    // Once authorized thread-updated advances epoch to 3, staleEpochThreads clears!
+    await client.ingestRelayMessage({
+      type: 'verdant/thread-updated/1',
+      thread: {
+        ...thrEpoch1,
+        mlsEpoch: 3,
+        updatedAt: '2026-12-01T00:05:00.000Z',
+      },
+    });
+    assert.equal(client.getSnapshot().staleEpochThreads?.[thrEpoch1.id], undefined);
   });
 });

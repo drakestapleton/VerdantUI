@@ -215,6 +215,8 @@ export interface StitchSyncSnapshot {
   readonly helperAuthorizations: readonly SignedHelperAuthorization[];
   readonly revokedHelpers: readonly SignedHelperRevocation[];
   readonly contactReturnAcks?: readonly SignedContactReturnAck[];
+  /** Threads where a cryptographically verified member event carried an epoch higher than our local thread record. */
+  readonly staleEpochThreads?: Readonly<Record<string, ThreadEpochDriftInfo>>;
   readonly refusedCount: number;
   readonly lastRefusal: string | null;
   readonly error: string | null;
@@ -306,10 +308,44 @@ export function p256KeyThumbprint(jwk: JsonWebKey | undefined | null): string | 
   return `${jwk.x}.${jwk.y}`;
 }
 
+export interface ThreadEpochDriftInfo {
+  readonly threadId: string;
+  readonly localEpoch: number;
+  readonly observedEpoch: number;
+  readonly observedEventId: string;
+  readonly observedSenderPrismId: string;
+  readonly reason: 'higher-event-epoch';
+  readonly detectedAt: string;
+}
+
+export function detectThreadEpochDrift(
+  thread: { readonly id: string; readonly mlsEpoch: number } | undefined | null,
+  event: { readonly id: string; readonly senderPrismId: string; readonly mlsEpoch: number },
+  detectedAt = new Date().toISOString(),
+): ThreadEpochDriftInfo | null {
+  if (!thread) return null;
+  if (!Number.isFinite(thread.mlsEpoch) || !Number.isFinite(event.mlsEpoch)) return null;
+  if (event.mlsEpoch <= thread.mlsEpoch) return null;
+  return {
+    threadId: thread.id,
+    localEpoch: thread.mlsEpoch,
+    observedEpoch: event.mlsEpoch,
+    observedEventId: event.id,
+    observedSenderPrismId: event.senderPrismId,
+    reason: 'higher-event-epoch',
+    detectedAt,
+  };
+}
+
 export interface VerifyStitchEventResult {
   readonly ok: boolean;
   readonly reason?: string;
   readonly keyThumbprint?: string;
+  /** Present when a cryptographically verified member event has `event.mlsEpoch > thread.mlsEpoch`. */
+  readonly epochDrift?: {
+    readonly localEpoch: number;
+    readonly observedEpoch: number;
+  };
 }
 
 /**
@@ -428,7 +464,16 @@ export async function verifyStitchThreadEvent(params: {
     };
   }
 
-  return { ok: true, keyThumbprint: thumb };
+  const epochDrift =
+    Number.isFinite(thread.mlsEpoch) && Number.isFinite(ev.mlsEpoch) && ev.mlsEpoch > thread.mlsEpoch
+      ? { localEpoch: thread.mlsEpoch, observedEpoch: ev.mlsEpoch }
+      : undefined;
+
+  return {
+    ok: true,
+    keyThumbprint: thumb,
+    ...(epochDrift ? { epochDrift } : {}),
+  };
 }
 
 async function signPayload(identity: PrismInstanceIdentity, payload: Uint8Array): Promise<string> {
@@ -519,6 +564,7 @@ export class VerdantStitchSyncClient {
   private humanHandleAliases = new Map<string, Set<string>>();
   private threadsMap = new Map<string, StitchThread>();
   private eventsMap = new Map<string, StitchThreadEvent[]>();
+  private staleEpochThreadsMap = new Map<string, ThreadEpochDriftInfo>();
   private spacePoliciesMap = new Map<string, StitchSpacePolicy>();
   private threadSpaceMap = new Map<string, string>();
   private revokedHelpersMap = new Map<string, SignedHelperRevocation>(
@@ -565,6 +611,7 @@ export class VerdantStitchSyncClient {
     helperAuthorizations: loadHelperAuthorizations(),
     revokedHelpers: loadHelperRevocations(),
     contactReturnAcks: [],
+    staleEpochThreads: {},
     refusedCount: 0,
     lastRefusal: null,
     error: null,
@@ -627,6 +674,10 @@ export class VerdantStitchSyncClient {
     for (const [k, v] of this.peerProfilesMap.entries()) {
       peerProfilesObj[k] = v;
     }
+    const staleEpochObj: Record<string, ThreadEpochDriftInfo> = {};
+    for (const [k, v] of this.staleEpochThreadsMap.entries()) {
+      staleEpochObj[k] = v;
+    }
     this.snapshot = {
       ...this.snapshot,
       ...patch,
@@ -642,6 +693,7 @@ export class VerdantStitchSyncClient {
       helperAuthorizations: Array.from(this.helperAuthorizationsMap.values()),
       revokedHelpers: Array.from(this.revokedHelpersMap.values()),
       contactReturnAcks: Array.from(this.contactReturnAcksMap.values()),
+      staleEpochThreads: staleEpochObj,
     };
     for (const l of this.listeners) {
       try {
@@ -2012,6 +2064,17 @@ export class VerdantStitchSyncClient {
           payload.thread.updatedAt >= existing.updatedAt)
       ) {
         this.threadsMap.set(payload.thread.id, payload.thread);
+        const existingDrift = this.staleEpochThreadsMap.get(payload.thread.id);
+        if (existingDrift) {
+          if (payload.thread.mlsEpoch >= existingDrift.observedEpoch) {
+            this.staleEpochThreadsMap.delete(payload.thread.id);
+          } else if (payload.thread.mlsEpoch > existingDrift.localEpoch) {
+            this.staleEpochThreadsMap.set(payload.thread.id, {
+              ...existingDrift,
+              localEpoch: payload.thread.mlsEpoch,
+            });
+          }
+        }
         this.emit();
       }
       return { accepted: true };
@@ -2051,6 +2114,13 @@ export class VerdantStitchSyncClient {
           ...thread,
           updatedAt: latestAt >= thread.updatedAt ? latestAt : thread.updatedAt,
         });
+        const drift = detectThreadEpochDrift(thread, ev);
+        if (drift) {
+          const prev = this.staleEpochThreadsMap.get(ev.threadId);
+          if (!prev || drift.observedEpoch >= prev.observedEpoch) {
+            this.staleEpochThreadsMap.set(ev.threadId, drift);
+          }
+        }
       }
       if (ev.kind === 'frame-update') {
         this.emit({ lastFrameUpdate: ev });
@@ -2166,10 +2236,22 @@ export class VerdantStitchSyncClient {
     readonly body: string;
     readonly data?: Readonly<Record<string, unknown>>;
     readonly senderOverride?: { readonly prismId: string; readonly kind: 'human' | 'agent' };
-  }): Promise<{ readonly ok: boolean; readonly error?: string; readonly event?: StitchThreadEvent }> {
+  }): Promise<{ readonly ok: boolean; readonly error?: string; readonly event?: StitchThreadEvent; readonly rosterStale?: boolean }> {
     const cfg = this.snapshot.config;
     const id = await this.ensureIdentity(cfg?.handle || '');
+    if (this.staleEpochThreadsMap.has(params.threadId) && this.ipnsMailbox) {
+      await this.pollIpnsMailboxesNow().catch(() => 0);
+    }
     const thread = this.threadsMap.get(params.threadId);
+    const activeDrift = this.staleEpochThreadsMap.get(params.threadId);
+    if (activeDrift && (!thread || thread.mlsEpoch < activeDrift.observedEpoch)) {
+      const localEpoch = thread?.mlsEpoch ?? activeDrift.localEpoch;
+      return {
+        ok: false,
+        rosterStale: true,
+        error: `refused ERR_STALE_THREAD_EPOCH: thread ${params.threadId} local epoch ${localEpoch} is behind verified observed epoch ${activeDrift.observedEpoch}; reconcile roster before sending`,
+      };
+    }
     const unsigned = {
       schema: 'verdant/thread-event/1' as const,
       threadId: params.threadId,
