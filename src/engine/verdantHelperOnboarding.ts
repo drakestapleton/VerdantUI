@@ -515,6 +515,9 @@ export async function verifyHelperAuthorization(params: {
   if (!a || a.schema !== HELPER_AUTHORIZATION_SCHEMA) {
     return { ok: false, reason: 'ERR_INVALID_AUTHZ_SCHEMA' };
   }
+  if (!a.ownerPrismId?.startsWith('prism:') || !prismIdMatchesP256KeySync(a.ownerPrismId, a.ownerPublicKeyJwk)) {
+    return { ok: false, reason: 'ERR_AUTHZ_OWNER_KEY_MISMATCH' };
+  }
   // LexLean theorem: revocation_dominates_helper_access
   if (params.revokedPrismIds.has(a.helperPrismId)) {
     return { ok: false, reason: `ERR_HELPER_REVOKED: ${a.helperPrismId} has been revoked` };

@@ -552,22 +552,31 @@ export class VerdantMessagingStore {
     return out;
   }
 
-  private resolveHelperOwner(prismId: string, explicitOwnerPrismId?: string): string | null {
-    if (explicitOwnerPrismId?.startsWith('prism:')) return explicitOwnerPrismId;
-    const fromOwners = this.stitchSnap?.helperOwners?.[prismId];
-    if (fromOwners?.startsWith('prism:')) return fromOwners;
+  private resolveHelperOwner(
+    prismId: string,
+    localIds: ReadonlySet<string>,
+    foreignHintOwnerPrismId?: string,
+  ): string | null {
+    // Verified local/owned helper authorization always wins.
     const fromAuthz = this.stitchSnap?.helperAuthorizations?.find(
       (a) => a.helperPrismId === prismId,
     )?.ownerPrismId;
     if (fromAuthz?.startsWith('prism:')) return fromAuthz;
+    // Trusted helperOwners map from StitchSync (only populated from verified authorizations,
+    // locally minted agents, or non-local helper profiles — never from thread rosters or grants).
+    const fromOwners = this.stitchSnap?.helperOwners?.[prismId];
+    if (fromOwners?.startsWith('prism:')) return fromOwners;
+    // A remote substrate profile can attest a FOREIGN owner (narrowing access), never local ownership.
     const fromProfile = this.stitchSnap?.peerProfiles?.[prismId]?.ownerPrismId;
-    if (fromProfile?.startsWith('prism:')) return fromProfile;
-    for (const t of this.stitchSnap?.threads ?? []) {
-      const match = t.participants.find((p) => p.prismId === prismId && p.ownerPrismId);
-      if (match?.ownerPrismId?.startsWith('prism:')) return match.ownerPrismId;
+    if (fromProfile?.startsWith('prism:') && !localIds.has(fromProfile)) return fromProfile;
+    // A caller-provided hint can only narrow access to a foreign owner, never elevate to local owner.
+    if (foreignHintOwnerPrismId?.startsWith('prism:') && !localIds.has(foreignHintOwnerPrismId)) {
+      return foreignHintOwnerPrismId;
     }
     const fromCustom = this.state.customContacts.find((c) => c.prismId === prismId)?.ownerPrismId;
-    if (fromCustom?.startsWith('prism:')) return fromCustom;
+    if (fromCustom?.startsWith('prism:') && (!this.isKnownRemoteAgent(prismId) || !localIds.has(fromCustom))) {
+      return fromCustom;
+    }
     return null;
   }
 
@@ -596,7 +605,7 @@ export class VerdantMessagingStore {
       let ownerPrismId: string | undefined;
       let contactGrantId: string | undefined;
       if (isAgent) {
-        const resolvedOwner = this.resolveHelperOwner(peer.prismId);
+        const resolvedOwner = this.resolveHelperOwner(peer.prismId, localIds);
         const decision = canHelperBeContactOfHuman({
           helperPrismId: peer.prismId,
           helperOwnerPrismId: resolvedOwner,
@@ -632,7 +641,7 @@ export class VerdantMessagingStore {
         let ownerPrismId: string | undefined;
         let contactGrantId: string | undefined;
         if (p.kind === 'agent') {
-          const resolvedOwner = this.resolveHelperOwner(p.prismId, p.ownerPrismId);
+          const resolvedOwner = this.resolveHelperOwner(p.prismId, localIds);
           const decision = canHelperBeContactOfHuman({
             helperPrismId: p.prismId,
             helperOwnerPrismId: resolvedOwner,
@@ -662,7 +671,8 @@ export class VerdantMessagingStore {
     }
     for (const grant of helperContactGrants) {
       if (localIds.has(grant.helperPrismId) || byPrismId.has(grant.helperPrismId)) continue;
-      const resolvedOwner = this.resolveHelperOwner(grant.helperPrismId, grant.ownerPrismId);
+      // Never pass untrusted grant.ownerPrismId as an owner override; owner must be independently known.
+      const resolvedOwner = this.resolveHelperOwner(grant.helperPrismId, localIds);
       const decision = canHelperBeContactOfHuman({
         helperPrismId: grant.helperPrismId,
         helperOwnerPrismId: resolvedOwner,
@@ -677,7 +687,7 @@ export class VerdantMessagingStore {
         prismId: grant.helperPrismId,
         name: this.displayName(grant.helperPrismId, undefined, 'agent'),
         kind: 'agent',
-        ownerPrismId: resolvedOwner ?? grant.ownerPrismId,
+        ...(resolvedOwner ? { ownerPrismId: resolvedOwner } : {}),
         ...(decision.basis === 'owner-contact-grant' ? { contactGrantId: decision.grantId } : {}),
         verified: true,
         tagline: hasHpke ? 'Encrypted messaging ready.' : 'Authorized helper contact.',
@@ -688,8 +698,9 @@ export class VerdantMessagingStore {
       if (localIds.has(custom.prismId)) continue;
       if (custom.kind === 'agent') {
         if (revokedIds.has(custom.prismId)) continue;
-        const resolvedOwner = this.resolveHelperOwner(custom.prismId, custom.ownerPrismId);
-        if (resolvedOwner && !localIds.has(resolvedOwner)) {
+        const resolvedOwner = this.resolveHelperOwner(custom.prismId, localIds, custom.ownerPrismId);
+        const isRemote = this.isKnownRemoteAgent(custom.prismId);
+        if ((resolvedOwner && !localIds.has(resolvedOwner)) || isRemote) {
           const decision = canHelperBeContactOfHuman({
             helperPrismId: custom.prismId,
             helperOwnerPrismId: resolvedOwner,
@@ -1093,8 +1104,9 @@ export class VerdantMessagingStore {
     if (params.kind === 'agent' && explicitId) {
       const localUser = this.resolveLocalUser();
       const localIds = this.getViewerHumanIds(localUser);
-      const resolvedOwner = this.resolveHelperOwner(explicitId, params.ownerPrismId);
-      if (resolvedOwner && !localIds.has(resolvedOwner)) {
+      const resolvedOwner = this.resolveHelperOwner(explicitId, localIds, params.ownerPrismId);
+      const isRemote = this.isKnownRemoteAgent(explicitId);
+      if ((resolvedOwner && !localIds.has(resolvedOwner)) || isRemote) {
         const decision = canHelperBeContactOfHuman({
           helperPrismId: explicitId,
           helperOwnerPrismId: resolvedOwner,
@@ -1391,13 +1403,10 @@ export class VerdantMessagingStore {
     if (hasHuman) {
       for (const p of list) {
         if (p.kind !== 'agent') continue;
-        const resolvedOwner = this.resolveHelperOwner(p.prismId, p.ownerPrismId);
-        const isLocalCustom = this.state.customContacts.some(
-          (c) => c.prismId === p.prismId && (!c.ownerPrismId || localIds.has(c.ownerPrismId)),
-        );
+        const resolvedOwner = this.resolveHelperOwner(p.prismId, localIds, p.ownerPrismId);
         const needsIsolationCheck =
           Boolean(resolvedOwner && !localIds.has(resolvedOwner)) ||
-          (this.isKnownRemoteAgent(p.prismId) && !isLocalCustom);
+          this.isKnownRemoteAgent(p.prismId);
         if (needsIsolationCheck) {
           const decision = canHelperBeContactOfHuman({
             helperPrismId: p.prismId,
@@ -1573,13 +1582,10 @@ export class VerdantMessagingStore {
     // Helper-to-human contact isolation: refuse adding an unauthorized foreign helper into a
     // human-context thread unless explicitly authorized by its owner.
     if (contact.kind === 'agent' && targetParticipants.some((p) => p.kind === 'human')) {
-      const resolvedOwner = this.resolveHelperOwner(contact.prismId, contact.ownerPrismId);
-      const isLocalCustom = this.state.customContacts.some(
-        (c) => c.prismId === contact.prismId && (!c.ownerPrismId || localIds.has(c.ownerPrismId)),
-      );
+      const resolvedOwner = this.resolveHelperOwner(contact.prismId, localIds, contact.ownerPrismId);
       const needsIsolationCheck =
         Boolean(resolvedOwner && !localIds.has(resolvedOwner)) ||
-        (this.isKnownRemoteAgent(contact.prismId) && !isLocalCustom);
+        this.isKnownRemoteAgent(contact.prismId);
       if (needsIsolationCheck) {
         const decision = canHelperBeContactOfHuman({
           helperPrismId: contact.prismId,
@@ -1908,10 +1914,11 @@ export class VerdantMessagingStore {
     const revokedIds = this.getRevokedPrismIds();
     if (revokedIds.has(parsed.card.uid) || getVerdantStitchSyncClient().isHelperRevoked(parsed.card.uid)) return false;
     if (parsed.card.kind === 'agent') {
+      const localIds = this.getViewerHumanIds(localUser);
       const decision = canHelperBeContactOfHuman({
         helperPrismId: parsed.card.uid,
-        helperOwnerPrismId: this.resolveHelperOwner(parsed.card.uid),
-        viewerHumanIds: this.getViewerHumanIds(localUser),
+        helperOwnerPrismId: this.resolveHelperOwner(parsed.card.uid, localIds),
+        viewerHumanIds: localIds,
         helperContactGrants: this.stitchSnap?.helperContactGrants ?? [],
         revokedPrismIds: revokedIds,
       });
@@ -2044,10 +2051,11 @@ export class VerdantMessagingStore {
     }
     if (card.kind === 'agent') {
       const localUser = this.resolveLocalUser();
+      const localIds = this.getViewerHumanIds(localUser);
       const decision = canHelperBeContactOfHuman({
         helperPrismId: card.uid,
-        helperOwnerPrismId: this.resolveHelperOwner(card.uid),
-        viewerHumanIds: this.getViewerHumanIds(localUser),
+        helperOwnerPrismId: this.resolveHelperOwner(card.uid, localIds),
+        viewerHumanIds: localIds,
         helperContactGrants: this.stitchSnap?.helperContactGrants ?? [],
         revokedPrismIds: revokedIds,
       });

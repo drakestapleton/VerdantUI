@@ -952,4 +952,192 @@ describe('Helper-to-Human Contact Isolation & helper2helper Subthread Policy', (
       'refused: helper revoked',
     );
   });
+
+  it('blocks ownership-spoofing attacks: rogue self-claimed profile, Mallory grant on unknown-owner helper, spoofed thread roster ownerPrismId, and addContact on unowned remote agent', async () => {
+    const victimHuman = await createPrismIdentity({ slug: 'victim', carrier: 'browser' });
+    const mallory = await createPrismIdentity({ slug: 'mallory', carrier: 'browser' });
+    const rogueHelper = await createPrismIdentity({ slug: 'rogue', carrier: 'local' });
+    const unknownRemoteHelper = await createPrismIdentity({ slug: 'legacy-helper', carrier: 'local' });
+    const rogueMb = await createEd25519IpnsKeypair();
+
+    // Attack 1: Rogue remote helper self-signs SUBSTRATE_PROFILE_SCHEMA claiming ownerPrismId === victimHuman.prismId
+    const clientVictim = new VerdantStitchSyncClient();
+    (clientVictim as unknown as { identity: typeof victimHuman }).identity = victimHuman;
+    const rogueProfIngest = await clientVictim.ingestRelayMessage({
+      type: 'verdant/substrate-profile/1',
+      profile: {
+        schema: 'verdant/substrate-profile/1',
+        prismId: rogueHelper.prismId,
+        peerId: rogueHelper.serviceInstanceId,
+        label: 'Rogue Helper',
+        kind: 'agent',
+        ownerPrismId: victimHuman.prismId,
+        hpkePublicKey: 'rogue-hpke-pub',
+        ipnsMailbox: rogueMb.ipnsName,
+        publicKeyJwk: rogueHelper.publicKeyJwk,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    assert.equal(rogueProfIngest.accepted, true);
+    assert.equal(
+      clientVictim.getSnapshot().peers.some((p) => p.prismId === rogueHelper.prismId),
+      false,
+      'rogue helper self-claiming victim as ownerPrismId must NEVER enter victim peers',
+    );
+    assert.equal(
+      clientVictim.getSnapshot().helperOwners[rogueHelper.prismId],
+      undefined,
+      'rogue helper profile must NEVER write victim local ID into helperOwners',
+    );
+
+    // Attack 2: Attacker Mallory self-signs a SignedHelperContactGrant for an unknown-owner remote helper
+    await clientVictim.ingestRelayMessage({
+      type: 'verdant/substrate-profile/1',
+      profile: {
+        schema: 'verdant/substrate-profile/1',
+        prismId: unknownRemoteHelper.prismId,
+        peerId: unknownRemoteHelper.serviceInstanceId,
+        label: 'Legacy Helper',
+        kind: 'agent',
+        hpkePublicKey: 'legacy-hpke-pub',
+        publicKeyJwk: unknownRemoteHelper.publicKeyJwk,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    const malloryGrant = await createSignedHelperContactGrant({
+      ownerIdentity: mallory,
+      helperPrismId: unknownRemoteHelper.prismId,
+      recipientPrismId: victimHuman.prismId,
+      revokedPrismIds: new Set(),
+    });
+    const malloryGrantIngest = await clientVictim.ingestRelayMessage({
+      type: HELPER_CONTACT_GRANT_SCHEMA,
+      helperContactGrant: malloryGrant,
+    });
+    assert.equal(malloryGrantIngest.accepted, false);
+    assert.match(malloryGrantIngest.reason ?? '', /ERR_CONTACT_GRANT_UNKNOWN_HELPER_OWNER/);
+    assert.equal(
+      clientVictim.getSnapshot().helperOwners[unknownRemoteHelper.prismId],
+      undefined,
+      'Mallory contact grant must NEVER hijack helperOwners for an unknown-owner helper',
+    );
+    assert.equal(
+      clientVictim.getSnapshot().peers.some((p) => p.prismId === unknownRemoteHelper.prismId),
+      false,
+      'Mallory contact grant must NEVER promote an unknown-owner helper into victim peers',
+    );
+
+    // Policy-level check: canHelperBeContactOfHuman ALSO fails closed when helperOwnerPrismId is null even with Mallory grant
+    const policyUnknownWithGrant = canHelperBeContactOfHuman({
+      helperPrismId: unknownRemoteHelper.prismId,
+      helperOwnerPrismId: null,
+      viewerHumanIds: new Set([victimHuman.prismId]),
+      helperContactGrants: [malloryGrant],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(policyUnknownWithGrant.ok, false);
+    if (!policyUnknownWithGrant.ok) {
+      assert.equal(policyUnknownWithGrant.code, 'ERR_HELPER_CONTACT_UNAUTHORIZED');
+    }
+
+    // Attack 3: Thread record with spoofed participants[].ownerPrismId === victimHuman on a foreign helper
+    // NEVER promotes into contacts, AND addContact refuses an unowned known remote agent!
+    const spoofedThreadIngest = await clientVictim.ingestRelayMessage({
+      type: 'verdant/thread-created/1',
+      thread: {
+        schema: 'verdant/universal-thread/1',
+        id: 'thr-spoofed-owner',
+        title: 'Spoofed Thread',
+        cardinality: 'multi-party',
+        mlsEpoch: 1,
+        participants: [
+          { prismId: victimHuman.prismId, kind: 'human', label: 'Victim' },
+          { prismId: mallory.prismId, kind: 'human', label: 'Mallory' },
+          { prismId: rogueHelper.prismId, kind: 'agent', label: 'Rogue Helper', ownerPrismId: victimHuman.prismId },
+          { prismId: unknownRemoteHelper.prismId, kind: 'agent', label: 'Legacy Helper' },
+        ],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    assert.equal(spoofedThreadIngest.accepted, true);
+    assert.equal(
+      clientVictim.getSnapshot().helperOwners[rogueHelper.prismId],
+      undefined,
+      'thread participant ownerPrismId must NEVER populate helperOwners',
+    );
+
+    const storeVictim = new VerdantMessagingStore({ persist: false, attachStitch: false });
+    const internal = storeVictim as unknown as {
+      stitchSnap: unknown;
+      state: { customContacts: Array<Record<string, unknown>> };
+      recompute: () => void;
+    };
+    // Feed StitchSync's snapshot + an injected Mallory grant directly into MessagingStore to test defense-in-depth
+    const stitchSnap = clientVictim.getSnapshot();
+    internal.stitchSnap = {
+      ...stitchSnap,
+      localPrismId: victimHuman.prismId,
+      helperContactGrants: [malloryGrant],
+    };
+    internal.recompute();
+
+    const victimContacts = storeVictim.getSnapshot().contacts;
+    assert.equal(
+      victimContacts.some((c) => c.prismId === rogueHelper.prismId),
+      false,
+      'spoofed profile + spoofed thread ownerPrismId must NEVER promote rogue helper into contacts',
+    );
+    assert.equal(
+      victimContacts.some((c) => c.prismId === unknownRemoteHelper.prismId),
+      false,
+      'Mallory contact grant for unknown-owner remote helper must NEVER promote it into contacts',
+    );
+
+    // Defect 2 check: addContact MUST refuse adding an unowned known remote agent
+    assert.throws(
+      () =>
+        storeVictim.addContact({
+          name: 'Legacy Helper',
+          kind: 'agent',
+          prismId: unknownRemoteHelper.prismId,
+        }),
+      /ERR_HELPER_CONTACT_UNAUTHORIZED/,
+    );
+    assert.throws(
+      () =>
+        storeVictim.addContact({
+          name: 'Rogue Helper',
+          kind: 'agent',
+          prismId: rogueHelper.prismId,
+          ownerPrismId: victimHuman.prismId,
+        }),
+      /ERR_HELPER_CONTACT_UNAUTHORIZED/,
+    );
+
+    // Even if a pre-existing customContact held an unowned known remote agent, buildContacts + createThread MUST refuse it
+    internal.state.customContacts.push({
+      id: `contact-${unknownRemoteHelper.prismId}`,
+      prismId: unknownRemoteHelper.prismId,
+      name: 'Legacy Helper',
+      kind: 'agent',
+      tagline: 'Injected custom contact',
+    });
+    internal.recompute();
+    assert.equal(
+      storeVictim.getSnapshot().contacts.some((c) => c.prismId === unknownRemoteHelper.prismId),
+      false,
+      'buildContacts must filter out unowned known remote agents even if present in customContacts',
+    );
+    assert.throws(
+      () =>
+        storeVictim.createThread({
+          title: 'Sneaky thread with unowned remote agent',
+          participants: [{ prismId: unknownRemoteHelper.prismId, name: 'Legacy Helper', kind: 'agent' }],
+        }),
+      /ERR_HELPER_CONTACT_UNAUTHORIZED/,
+    );
+
+    storeVictim.dispose();
+  });
 });

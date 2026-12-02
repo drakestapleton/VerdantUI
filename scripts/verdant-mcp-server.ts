@@ -1933,13 +1933,20 @@ export class VerdantMcpRuntime {
       }
       if (msg?.type === HELPER_CONTACT_GRANT_SCHEMA && (msg as { helperContactGrant?: SignedHelperContactGrant }).helperContactGrant?.grantId) {
         const grant = (msg as { helperContactGrant: SignedHelperContactGrant }).helperContactGrant;
-        const localOwner =
+        const knownOwner =
           this.identity && grant.helperPrismId === this.identity.prismId
             ? this.getLocalHelperOwnerPrismId() ?? undefined
             : this.getStudioAdapter().readPeerProfiles()[grant.helperPrismId]?.ownerPrismId;
+        if (!knownOwner) {
+          refused.push({
+            eventId: `contact-grant:${grant.grantId}`,
+            reason: `ERR_CONTACT_GRANT_UNKNOWN_HELPER_OWNER: helper ${grant.helperPrismId} has no verified owner`,
+          });
+          return;
+        }
         const verdict = await verifyHelperContactGrant({
           grant,
-          expectedOwnerPrismId: localOwner,
+          expectedOwnerPrismId: knownOwner,
           revokedPrismIds: this.getRevokedHelperPrismIds(),
           allowRevokedRecord: Boolean(grant.revokedAt),
         });
@@ -1952,6 +1959,13 @@ export class VerdantMcpRuntime {
         return;
       }
       if (msg?.type === SUBSTRATE_PROFILE_SCHEMA && msg.profile?.prismId) {
+        if (envelopeSender && envelopeSender !== msg.profile.prismId) {
+          refused.push({
+            eventId: `profile:${msg.profile.prismId}`,
+            reason: `refused ERR_SPOOFED_PROFILE: envelope sender ${envelopeSender} does not match profile ${msg.profile.prismId}`,
+          });
+          return;
+        }
         if (this.getRevokedHelperPrismIds().has(msg.profile.prismId)) {
           refused.push({
             eventId: `profile:${msg.profile.prismId}`,
@@ -2194,9 +2208,7 @@ export class VerdantMcpRuntime {
       const helperOwnerPrismId =
         senderPrismId === id.prismId
           ? this.getLocalHelperOwnerPrismId()
-          : thread.participants.find((p) => p.prismId === senderPrismId)?.ownerPrismId ??
-            this.getStudioAdapter().readPeerProfiles()[senderPrismId]?.ownerPrismId ??
-            null;
+          : this.getStudioAdapter().readPeerProfiles()[senderPrismId]?.ownerPrismId ?? null;
       const channelCheck = canHelperCommunicateInThread({
         helperPrismId: senderPrismId,
         helperOwnerPrismId,

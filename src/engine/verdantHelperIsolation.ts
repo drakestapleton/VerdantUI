@@ -177,11 +177,13 @@ export function canHelperBeContactOfHuman(params: {
   }
 
   // LexLean theorem: owner_authorized_helper_contact_admitted
+  // Fail-closed: a contact grant is honored ONLY when the helper's verified owner is known
+  // and matches `grant.ownerPrismId` (prevents third-party hijacking of unknown-owner helpers).
   const latestGrants = selectLatestHelperContactGrants(helperContactGrants);
   for (const grant of latestGrants) {
     if (grant.helperPrismId !== helperPrismId) continue;
     if (!viewerHumanIds.has(grant.recipientPrismId)) continue;
-    if (helperOwnerPrismId && grant.ownerPrismId !== helperOwnerPrismId) continue;
+    if (!helperOwnerPrismId || grant.ownerPrismId !== helperOwnerPrismId) continue;
     if (grant.revokedAt) continue;
     if (grant.expiresAt) {
       const expMs = Date.parse(grant.expiresAt);

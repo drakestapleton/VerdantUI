@@ -573,6 +573,7 @@ export class VerdantStitchSyncClient {
     loadHelperAuthorizations().map((a) => [a.helperPrismId, a]),
   );
   private helperOwnersMap = new Map<string, string>();
+  private verifiedAuthzOwnersMap = new Map<string, string>();
   private helperContactGrantsMap = new Map<string, SignedHelperContactGrant>(
     selectLatestHelperContactGrants(loadHelperContactGrants()).map((g) => [helperContactGrantKey(g), g]),
   );
@@ -589,12 +590,8 @@ export class VerdantStitchSyncClient {
         this.helperOwnersMap.set(rec.prismId, rec.delegatorPrismId);
       }
     }
-    for (const grant of this.helperContactGrantsMap.values()) {
-      if (!this.helperOwnersMap.has(grant.helperPrismId)) {
-        this.helperOwnersMap.set(grant.helperPrismId, grant.ownerPrismId);
-      }
-    }
     for (const authz of this.helperAuthorizationsMap.values()) {
+      this.verifiedAuthzOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
       this.helperOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
       this.registerAuthorizedHelperProfile(authz);
       this.registerAuthorizedHelperPeer(authz);
@@ -729,17 +726,42 @@ export class VerdantStitchSyncClient {
   }
 
   /**
-   * True iff an agent helper may appear in this human's local peer directory (own helper or
-   * explicitly authorized by its owner via a verified non-revoked `SignedHelperContactGrant`).
+   * Resolves a helper's trusted owner Prism ID:
+   *   - Local ownership (`myIds.has(owner)`) is trusted ONLY from locally owned verified
+   *     `helperAuthorizationsMap` or non-revoked `loadMintedAgentRecords()` — NEVER from remote
+   *     profiles, thread records, or contact grants.
+   *   - Remote ownership (`!myIds.has(owner)`) comes from verified `HELPER_AUTHORIZATION_SCHEMA`
+   *     or (when no verified authorization exists) the helper's own non-local `ownerPrismId`.
    */
-  private canExposeAgentInPeers(helperPrismId: string, ownerOverride?: string | null): boolean {
+  private resolveTrustedHelperOwner(helperPrismId: string): string | null {
+    const myIds = this.getLocalHumanIds();
+    const localAuthz = this.helperAuthorizationsMap.get(helperPrismId);
+    if (localAuthz && myIds.has(localAuthz.ownerPrismId)) {
+      return localAuthz.ownerPrismId;
+    }
+    const minted = loadMintedAgentRecords().find((r) => r.prismId === helperPrismId && !r.revokedAt);
+    if (minted && myIds.has(minted.delegatorPrismId)) {
+      return minted.delegatorPrismId;
+    }
+    const verifiedOwner = this.verifiedAuthzOwnersMap.get(helperPrismId);
+    if (verifiedOwner && !myIds.has(verifiedOwner)) {
+      return verifiedOwner;
+    }
+    const recorded = this.helperOwnersMap.get(helperPrismId);
+    if (recorded && !myIds.has(recorded)) {
+      return recorded;
+    }
+    return null;
+  }
+
+  /**
+   * True iff an agent helper may appear in this human's local peer directory (own helper or
+   * explicitly authorized by its verified owner via a non-revoked `SignedHelperContactGrant`).
+   */
+  private canExposeAgentInPeers(helperPrismId: string): boolean {
     const viewerHumanIds = this.getLocalHumanIds();
     if (viewerHumanIds.size === 0) return false;
-    const ownerPrismId =
-      ownerOverride ??
-      this.helperOwnersMap.get(helperPrismId) ??
-      this.peerProfilesMap.get(helperPrismId)?.ownerPrismId ??
-      null;
+    const ownerPrismId = this.resolveTrustedHelperOwner(helperPrismId);
     return canHelperBeContactOfHuman({
       helperPrismId,
       helperOwnerPrismId: ownerPrismId,
@@ -774,18 +796,33 @@ export class VerdantStitchSyncClient {
     }
   }
 
-  /** Prunes any foreign helper authorizations or unowned agent peers once local identity is known. */
+  /** Prunes any foreign helper authorizations or spoofed/unowned agent peers once local identity is known. */
   private pruneForeignHelperState(): void {
     const myIds = this.getLocalHumanIds();
     if (myIds.size === 0) return;
     let authzPruned = false;
+    const locallyMintedIds = new Set(
+      loadMintedAgentRecords()
+        .filter((r) => !r.revokedAt && myIds.has(r.delegatorPrismId))
+        .map((r) => r.prismId),
+    );
     for (const [helperId, authz] of Array.from(this.helperAuthorizationsMap.entries())) {
+      this.verifiedAuthzOwnersMap.set(helperId, authz.ownerPrismId);
       this.helperOwnersMap.set(helperId, authz.ownerPrismId);
       if (!myIds.has(authz.ownerPrismId)) {
         this.helperAuthorizationsMap.delete(helperId);
         authzPruned = true;
       } else {
         this.registerAuthorizedHelperPeer(authz);
+      }
+    }
+    // Strip any unverified helperOwnersMap entry claiming local ownership
+    for (const [helperId, ownerId] of Array.from(this.helperOwnersMap.entries())) {
+      if (myIds.has(ownerId)) {
+        const hasLocalAuthz = this.helperAuthorizationsMap.has(helperId);
+        if (!hasLocalAuthz && !locallyMintedIds.has(helperId)) {
+          this.helperOwnersMap.delete(helperId);
+        }
       }
     }
     if (authzPruned) {
@@ -888,15 +925,21 @@ export class VerdantStitchSyncClient {
     }>('stitch-history-v1', this.bootedRoot.keys.hpke);
     if (!archived) return;
     let changed = false;
+    const myIds = this.getLocalHumanIds();
     for (const prof of archived.peerProfiles ?? []) {
       if (prof?.prismId && prof.hpkePublicKey && !this.peerProfilesMap.has(prof.prismId)) {
         this.peerProfilesMap.set(prof.prismId, prof);
-        if (prof.ownerPrismId && !this.helperOwnersMap.has(prof.prismId)) {
+        if (
+          prof.ownerPrismId?.startsWith('prism:') &&
+          !myIds.has(prof.ownerPrismId) &&
+          !this.verifiedAuthzOwnersMap.has(prof.prismId) &&
+          !this.helperOwnersMap.has(prof.prismId)
+        ) {
           this.helperOwnersMap.set(prof.prismId, prof.ownerPrismId);
         }
         void this.retryHeldThreadPayloads();
         const role = prof.kind ?? 'agent';
-        if (role === 'human' || this.canExposeAgentInPeers(prof.prismId, prof.ownerPrismId)) {
+        if (role === 'human' || this.canExposeAgentInPeers(prof.prismId)) {
           this.peersMap.set(prof.prismId, {
             prismId: prof.prismId,
             role,
@@ -2056,6 +2099,7 @@ export class VerdantStitchSyncClient {
       }
       // Always record verified helper ownership & HPKE profile (required for shared-thread sealing),
       // but ONLY admit into local owned helperAuthorizationsMap / peersMap if owned by THIS human!
+      this.verifiedAuthzOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
       this.helperOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
       this.registerAuthorizedHelperProfile(authz);
       const myIds = this.getLocalHumanIds();
@@ -2073,7 +2117,12 @@ export class VerdantStitchSyncClient {
 
     if (payload.type === HELPER_CONTACT_GRANT_SCHEMA && payload.helperContactGrant?.grantId) {
       const grant = payload.helperContactGrant;
-      const knownOwner = this.helperOwnersMap.get(grant.helperPrismId);
+      const knownOwner = this.resolveTrustedHelperOwner(grant.helperPrismId);
+      if (!knownOwner) {
+        const reason = `ERR_CONTACT_GRANT_UNKNOWN_HELPER_OWNER: helper ${grant.helperPrismId} has no verified owner; contact grant refused`;
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+        return { accepted: false, reason };
+      }
       const verdict = await verifyHelperContactGrant({
         grant,
         expectedOwnerPrismId: knownOwner,
@@ -2083,9 +2132,6 @@ export class VerdantStitchSyncClient {
       if (!verdict.ok) {
         this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: verdict.reason });
         return { accepted: false, reason: verdict.reason };
-      }
-      if (!knownOwner) {
-        this.helperOwnersMap.set(grant.helperPrismId, grant.ownerPrismId);
       }
       const merged = selectLatestHelperContactGrants([
         ...Array.from(this.helperContactGrantsMap.values()),
@@ -2137,13 +2183,20 @@ export class VerdantStitchSyncClient {
         if (typeof prof.ipnsMailbox === 'string') rememberMailbox(prof.prismId, prof.ipnsMailbox);
         void this.retryHeldThreadPayloads();
       }
-      if (prof.ownerPrismId?.startsWith('prism:') && !this.helperOwnersMap.has(prof.prismId)) {
+      const myIds = this.getLocalHumanIds();
+      // A remote profile can NEVER claim local ownership (`myIds.has(prof.ownerPrismId)`) or override
+      // an already-verified `SignedHelperAuthorization`.
+      if (
+        prof.ownerPrismId?.startsWith('prism:') &&
+        !myIds.has(prof.ownerPrismId) &&
+        !this.verifiedAuthzOwnersMap.has(prof.prismId) &&
+        !this.helperOwnersMap.has(prof.prismId)
+      ) {
         this.helperOwnersMap.set(prof.prismId, prof.ownerPrismId);
       }
-      const myIds = this.getLocalHumanIds();
       const role = prof.kind ?? 'agent';
       if (!myIds.has(prof.prismId)) {
-        if (role === 'human' || this.canExposeAgentInPeers(prof.prismId, prof.ownerPrismId)) {
+        if (role === 'human' || this.canExposeAgentInPeers(prof.prismId)) {
           this.peersMap.set(prof.prismId, {
             prismId: prof.prismId,
             role,
@@ -2230,11 +2283,6 @@ export class VerdantStitchSyncClient {
           const reason = `refused ${subCheck.code}: ${subCheck.reason}`;
           this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
           return { accepted: false, reason };
-        }
-      }
-      for (const p of payload.thread.participants) {
-        if (p.kind === 'agent' && p.ownerPrismId?.startsWith('prism:') && !this.helperOwnersMap.has(p.prismId)) {
-          this.helperOwnersMap.set(p.prismId, p.ownerPrismId);
         }
       }
       const existing = this.threadsMap.get(payload.thread.id);
@@ -2574,6 +2622,7 @@ export class VerdantStitchSyncClient {
     if (this.revokedHelpersMap.has(authz.helperPrismId)) return;
     const rec = loadMintedAgentRecords().find((a) => a.prismId === authz.helperPrismId);
     if (rec?.revokedAt) return;
+    this.verifiedAuthzOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
     this.helperOwnersMap.set(authz.helperPrismId, authz.ownerPrismId);
     this.registerAuthorizedHelperProfile(authz);
     const myIds = this.getLocalHumanIds();
@@ -2605,8 +2654,7 @@ export class VerdantStitchSyncClient {
     }
     const ownerOfHelper =
       this.helperAuthorizationsMap.get(params.helperPrismId)?.ownerPrismId ??
-      loadMintedAgentRecords().find((r) => r.prismId === params.helperPrismId && !r.revokedAt)?.delegatorPrismId ??
-      this.helperOwnersMap.get(params.helperPrismId);
+      loadMintedAgentRecords().find((r) => r.prismId === params.helperPrismId && !r.revokedAt)?.delegatorPrismId;
     if (!ownerOfHelper || !myIds.has(ownerOfHelper)) {
       return {
         ok: false,
@@ -2651,8 +2699,7 @@ export class VerdantStitchSyncClient {
     myIds.add(ownerIdentity.prismId);
     const ownerOfHelper =
       this.helperAuthorizationsMap.get(params.helperPrismId)?.ownerPrismId ??
-      loadMintedAgentRecords().find((r) => r.prismId === params.helperPrismId)?.delegatorPrismId ??
-      this.helperOwnersMap.get(params.helperPrismId);
+      loadMintedAgentRecords().find((r) => r.prismId === params.helperPrismId)?.delegatorPrismId;
     if (!ownerOfHelper || !myIds.has(ownerOfHelper)) {
       return {
         ok: false,
