@@ -74,6 +74,7 @@ import {
   verifyHelperContactGrant,
   verifyHelperJoinRequest,
   verifyHelperRevocation,
+  type HelperContactGrantScope,
   type PendingHelperInviteRecord,
   type SignedHelperAuthorization,
   type SignedHelperContactGrant,
@@ -82,6 +83,7 @@ import {
 } from './verdantHelperOnboarding';
 import {
   canHelperBeContactOfHuman,
+  canHelperCommunicateInThread,
   helperContactGrantKey,
   selectLatestHelperContactGrants,
   validateHelperSubthread,
@@ -2305,6 +2307,18 @@ export class VerdantStitchSyncClient {
         return { accepted: false, reason };
       }
       const thread = this.threadsMap.get(ev.threadId);
+      // Sidecar / channel topology gate FIRST: contact permission alone NEVER authorizes a helper
+      // post in a human-only channel (`contact_grant_never_admits_human_only_channel`).
+      if (
+        ev.senderKind === 'agent' &&
+        thread &&
+        thread.participants.some((p) => p.kind === 'human') &&
+        thread.participants.every((p) => p.kind === 'human')
+      ) {
+        const reason = `refused ERR_HELPER_HUMAN_ONLY_CHANNEL: helper ${ev.senderPrismId} cannot post in human-only channel ${thread.id}`;
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+        return { accepted: false, reason };
+      }
       const verdict = await verifyStitchThreadEvent({
         event: ev,
         thread,
@@ -2315,6 +2329,24 @@ export class VerdantStitchSyncClient {
         const reason = verdict.reason ?? 'refused: thread event failed verification';
         this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
         return { accepted: false, reason };
+      }
+      if (ev.senderKind === 'agent' && thread) {
+        const knownOwner = this.resolveTrustedHelperOwner(ev.senderPrismId);
+        if (knownOwner) {
+          const effectiveEpoch = Math.max(thread.mlsEpoch, Number(ev.mlsEpoch) || thread.mlsEpoch);
+          const channelCheck = canHelperCommunicateInThread({
+            helperPrismId: ev.senderPrismId,
+            helperOwnerPrismId: knownOwner,
+            thread: { ...thread, mlsEpoch: effectiveEpoch },
+            helperContactGrants: Array.from(this.helperContactGrantsMap.values()),
+            revokedPrismIds: revokedIds,
+          });
+          if (!channelCheck.ok) {
+            const reason = `refused ${channelCheck.code}: ${channelCheck.reason}`;
+            this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+            return { accepted: false, reason };
+          }
+        }
       }
       if (verdict.keyThumbprint && !this.pinnedKeys.has(ev.senderPrismId)) {
         this.pinnedKeys.set(ev.senderPrismId, verdict.keyThumbprint);
@@ -2636,12 +2668,19 @@ export class VerdantStitchSyncClient {
   }
 
   /**
-   * Owner action: explicitly authorizes another human (`recipientPrismId`) to add one of this
-   * owner's helpers (`helperPrismId`) as a contact or communicate with it in that human's context.
+   * Owner action: explicitly authorizes another human (`recipientPrismId`) to interact with one of
+   * this owner's helpers (`helperPrismId`):
+   *   - `scope: 'contact'` (default): authorizes Address Book admission & direct messaging.
+   *   - `scope: 'thread'` (requires `threadId`, optional `notAfterEpoch`): authorizes ONLY covered
+   *     exchanges inside `threadId` while leaving the helper absent from `recipientPrismId`'s
+   *     Address Book with zero DM or second-thread permission.
    */
   async grantHelperContactToHuman(params: {
     readonly helperPrismId: string;
     readonly recipientPrismId: string;
+    readonly scope?: HelperContactGrantScope;
+    readonly threadId?: string;
+    readonly notAfterEpoch?: number;
     readonly expiresAt?: string;
   }): Promise<{ readonly ok: boolean; readonly grant?: SignedHelperContactGrant; readonly error?: string }> {
     const cfg = this.snapshot.config;
@@ -2665,6 +2704,9 @@ export class VerdantStitchSyncClient {
       ownerIdentity,
       helperPrismId: params.helperPrismId,
       recipientPrismId: params.recipientPrismId,
+      scope: params.scope,
+      threadId: params.threadId,
+      notAfterEpoch: params.notAfterEpoch,
       expiresAt: params.expiresAt,
       revokedPrismIds: revokedIds,
     });
@@ -2686,12 +2728,17 @@ export class VerdantStitchSyncClient {
   }
 
   /**
-   * Owner action: signs & publishes a revoked `SignedHelperContactGrant` ending cross-human
-   * contact visibility for `(helperPrismId, recipientPrismId)`.
+   * Owner action: signs & publishes a revoked `SignedHelperContactGrant` ending ONLY the targeted
+   * grant (`grantId`/`targetGrantId`) or exact `(helperPrismId, recipientPrismId, scope, threadId)`
+   * scope without removing rights held under any separate still-valid grant.
    */
   async revokeHelperContactGrant(params: {
     readonly helperPrismId: string;
     readonly recipientPrismId: string;
+    readonly scope?: HelperContactGrantScope;
+    readonly threadId?: string;
+    readonly grantId?: string;
+    readonly targetGrantId?: string;
   }): Promise<{ readonly ok: boolean; readonly grant?: SignedHelperContactGrant; readonly error?: string }> {
     const cfg = this.snapshot.config;
     const ownerIdentity = await this.ensureIdentity(cfg?.handle || '');
@@ -2710,6 +2757,10 @@ export class VerdantStitchSyncClient {
       ownerIdentity,
       helperPrismId: params.helperPrismId,
       recipientPrismId: params.recipientPrismId,
+      scope: params.scope,
+      threadId: params.threadId,
+      grantId: params.grantId,
+      targetGrantId: params.targetGrantId,
       revokedAt: new Date().toISOString(),
     });
     const merged = selectLatestHelperContactGrants([

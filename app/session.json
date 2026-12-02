@@ -3,32 +3,32 @@
   "starter": null,
   "status": {
     "checked": {
-      "source": "blake3:10b9b182441c31ff88afa0e445d531b29d86821e886090ac8cde011df90723a0",
-      "at": "2026-12-02T21:56:37.553Z",
+      "source": "blake3:bdda6097bdb35db328defd299c3f2d9c13477cc462ddbeeb859525378849b18d",
+      "at": "2026-12-02T22:41:51.519Z",
       "where": "wasm",
-      "ms": 141,
-      "semanticId": "sha256:3c3e548bf8301c2a40e15829a1c891c1936afc6b8ee9ba8317ad0b9ebf17b282"
+      "ms": 172,
+      "semanticId": "sha256:f2e6bf052936be9e0707f0ec1ebc30bca3cf2b2bee744f7cef8920a3ef07d18d"
     },
     "proved": {
-      "source": "blake3:10b9b182441c31ff88afa0e445d531b29d86821e886090ac8cde011df90723a0",
-      "at": "2026-12-02T21:56:39.485Z",
+      "source": "blake3:bdda6097bdb35db328defd299c3f2d9c13477cc462ddbeeb859525378849b18d",
+      "at": "2026-12-02T22:41:53.422Z",
       "where": "kernel",
       "seconds": 0.4,
-      "semanticId": "sha256:3c3e548bf8301c2a40e15829a1c891c1936afc6b8ee9ba8317ad0b9ebf17b282"
+      "semanticId": "sha256:f2e6bf052936be9e0707f0ec1ebc30bca3cf2b2bee744f7cef8920a3ef07d18d"
     },
     "holo": "/Users/drakestapleton/.gemini/antigravity-cli/worktrees/3a7c413e-45b8-47be-9d49-93a321066450/swarm-helper-isolation-2b58c51a/app/.prism/build/verdant-ui.holo",
     "built": {
-      "source": "blake3:10b9b182441c31ff88afa0e445d531b29d86821e886090ac8cde011df90723a0",
+      "source": "blake3:bdda6097bdb35db328defd299c3f2d9c13477cc462ddbeeb859525378849b18d",
       "page": null,
       "pageKind": "generated",
       "path": "/Users/drakestapleton/.gemini/antigravity-cli/worktrees/3a7c413e-45b8-47be-9d49-93a321066450/swarm-helper-isolation-2b58c51a/app/.prism/build/verdant-ui.holo",
       "site": "/Users/drakestapleton/.gemini/antigravity-cli/worktrees/3a7c413e-45b8-47be-9d49-93a321066450/swarm-helper-isolation-2b58c51a/app/.prism/site",
-      "address": "blake3:a23f1b95d32b7f7292e93295eb74d47c069cf3ad7e12880dab35921445c323c9",
-      "semanticId": "sha256:3c3e548bf8301c2a40e15829a1c891c1936afc6b8ee9ba8317ad0b9ebf17b282",
-      "at": "2026-12-02T21:56:44.660Z",
-      "seconds": 5.4,
-      "passed": 92,
-      "total": 92,
+      "address": "blake3:e51c4cf2a2b9f1116663b7a3623df1847ea4885169d5ea2764e9af846e93be27",
+      "semanticId": "sha256:f2e6bf052936be9e0707f0ec1ebc30bca3cf2b2bee744f7cef8920a3ef07d18d",
+      "at": "2026-12-02T22:41:59.600Z",
+      "seconds": 6,
+      "passed": 103,
+      "total": 103,
       "builder": "evaluator-guest",
       "carries": {
         "snapshot": true,
@@ -37,10 +37,10 @@
       }
     },
     "lastBuild": {
-      "source": "blake3:10b9b182441c31ff88afa0e445d531b29d86821e886090ac8cde011df90723a0",
+      "source": "blake3:bdda6097bdb35db328defd299c3f2d9c13477cc462ddbeeb859525378849b18d",
       "result": {
         "ok": true,
-        "address": "blake3:a23f1b95d32b7f7292e93295eb74d47c069cf3ad7e12880dab35921445c323c9"
+        "address": "blake3:e51c4cf2a2b9f1116663b7a3623df1847ea4885169d5ea2764e9af846e93be27"
       }
     }
   }

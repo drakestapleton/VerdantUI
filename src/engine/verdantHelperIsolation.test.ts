@@ -3,12 +3,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { createPrismIdentity } from './stitchKernelCustody';
+import { createPrismIdentity, type PrismInstanceIdentity } from './stitchKernelCustody';
+import { blake3Digest, canonicalJson } from './studioGeneratorCatalog';
 import { createContactInviteCard, encodeContactInviteUrl } from './verdantAccessControl';
 import { createSignedEnvelopeV2, verifyEnvelopeV2 } from './verdantEnvelopeV2';
 import {
+  canHelperAccessThreadForHuman,
   canHelperBeContactOfHuman,
   canHelperCommunicateInThread,
+  selectLatestHelperContactGrants,
   validateHelperSubthread,
 } from './verdantHelperIsolation';
 import {
@@ -24,10 +27,57 @@ import {
 import { VerdantIpnsMailboxClient } from './verdantIpnsMailbox';
 import { VerdantMessagingStore } from './verdantMessagingStore';
 import { createEd25519IpnsKeypair } from './verdantOpenTransport';
-import { VerdantStitchSyncClient, threadRecordRefusal } from './verdantStitchSync';
+import {
+  VerdantStitchSyncClient,
+  type StitchThreadEvent,
+  threadRecordRefusal,
+} from './verdantStitchSync';
 import { ObserverStreamBus } from './observerStreamBus';
 import { VerdantHoloHost } from '../host/verdantHoloHost';
 import { VerdantMcpRuntime } from '../../scripts/verdant-mcp-server';
+
+async function createSignedStitchThreadEvent(params: {
+  readonly identity: PrismInstanceIdentity;
+  readonly threadId: string;
+  readonly kind: 'message';
+  readonly senderKind: 'human' | 'agent';
+  readonly mlsEpoch: number;
+  readonly body: string;
+}): Promise<StitchThreadEvent> {
+  const unsigned = {
+    schema: 'verdant/thread-event/1' as const,
+    threadId: params.threadId,
+    kind: params.kind,
+    at: new Date().toISOString(),
+    senderPrismId: params.identity.prismId,
+    senderKind: params.senderKind,
+    mlsEpoch: params.mlsEpoch,
+    body: params.body,
+  };
+  const digest = blake3Digest(canonicalJson(unsigned));
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    params.identity.privateKeyJwk!,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign'],
+  );
+  const sig = new Uint8Array(
+    await crypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      key,
+      new TextEncoder().encode(canonicalJson({ ...unsigned, digest })),
+    ),
+  );
+  const signatureHex = Array.from(sig, (b) => b.toString(16).padStart(2, '0')).join('');
+  return {
+    ...unsigned,
+    id: `evt-${digest.slice(7, 19)}`,
+    digest,
+    signatureHex,
+    publicKeyJwk: params.identity.publicKeyJwk,
+  };
+}
 
 describe('Helper-to-Human Contact Isolation & helper2helper Subthread Policy', () => {
   it('enforces all deterministic contact-admission, subthread, and channel-isolation rules (8+ cases)', async () => {
@@ -226,6 +276,7 @@ describe('Helper-to-Human Contact Isolation & helper2helper Subthread Policy', (
       helperPrismId: helperA.prismId,
       helperOwnerPrismId: ownerA.prismId,
       thread: {
+        parentThreadId: 'thr-parent-1',
         subthreadKind: 'helper2helper',
         participants: [
           { prismId: helperA.prismId, kind: 'agent', ownerPrismId: ownerA.prismId },
@@ -236,6 +287,24 @@ describe('Helper-to-Human Contact Isolation & helper2helper Subthread Policy', (
       revokedPrismIds: new Set(),
     });
     assert.deepEqual(h2hChannel, { ok: true, basis: 'helper2helper' });
+
+    const unparentedH2hDenied = canHelperCommunicateInThread({
+      helperPrismId: helperA.prismId,
+      helperOwnerPrismId: ownerA.prismId,
+      thread: {
+        subthreadKind: 'helper2helper',
+        participants: [
+          { prismId: helperA.prismId, kind: 'agent', ownerPrismId: ownerA.prismId },
+          { prismId: helperB.prismId, kind: 'agent', ownerPrismId: humanB.prismId },
+        ],
+      },
+      helperContactGrants: [],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(unparentedH2hDenied.ok, false);
+    if (!unparentedH2hDenied.ok) {
+      assert.equal(unparentedH2hDenied.code, 'ERR_HELPER2HELPER_REQUIRES_PARENT_THREAD');
+    }
   });
 
   it('signs, verifies, and wraps SignedHelperContactGrant in verdant/envelope/2 without ERR_KEY_ORDER and catches tampering', async () => {
@@ -920,7 +989,7 @@ describe('Helper-to-Human Contact Isolation & helper2helper Subthread Policy', (
     const snap = await host.loadFromBytes(holoBytes);
     assert.equal(snap.loaded, true);
     assert.equal(snap.verified, true);
-    assert.ok(snap.vectorCount >= 92, `Expected >=92 acceptance vectors, got ${snap.vectorCount}`);
+    assert.ok(snap.vectorCount >= 103, `Expected >=103 acceptance vectors, got ${snap.vectorCount}`);
     assert.equal(snap.vectorsPassed, snap.vectorCount);
 
     assert.equal((await host.dispatchRaw('verdant\tgrant\thelper-contact\t1\t0\t0')).raw, 'allow\thelper-contact');
@@ -950,6 +1019,52 @@ describe('Helper-to-Human Contact Isolation & helper2helper Subthread Policy', (
     assert.equal(
       (await host.dispatchRaw('verdant\tgrant\thelper-channel\thelper2helper\t0\t1\t1')).raw,
       'refused: helper revoked',
+    );
+
+    // Two-scope & topology-first Lean-proved dispatch gates (`helper-contact-scoped`, `helper-channel-scoped`)
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-contact-scoped\t0\t0\t1\t0')).raw,
+      'refused: helper contact requires owner authorization',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-contact-scoped\t0\t1\t0\t0')).raw,
+      'allow\thelper-contact-scoped',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-contact-scoped\t1\t0\t0\t0')).raw,
+      'allow\thelper-contact-scoped',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-contact-scoped\t0\t1\t1\t1')).raw,
+      'refused: helper revoked',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-channel-scoped\thuman-context\t0\t0\t0\t1\t1\t1\t0')).raw,
+      'refused: helper not admitted to human-only channel',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-channel-scoped\thelper2helper\t1\t0\t0\t0\t0\t1\t0')).raw,
+      'refused: helper2helper sidecar requires parent thread',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-channel-scoped\thelper2helper\t1\t1\t0\t0\t0\t0\t0')).raw,
+      'allow\thelper2helper',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-channel-scoped\thuman-context\t1\t0\t0\t0\t1\t1\t0')).raw,
+      'allow\thuman-context',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-channel-scoped\thuman-context\t1\t0\t0\t0\t0\t1\t0')).raw,
+      'refused: helper restricted to own human context',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-channel-scoped\thuman-context\t1\t0\t0\t0\t1\t0\t0')).raw,
+      'refused: helper thread grant epoch expired',
+    );
+    assert.equal(
+      (await host.dispatchRaw('verdant\tgrant\thelper-channel-scoped\thuman-context\t1\t0\t0\t1\t1\t0\t0')).raw,
+      'allow\thuman-context',
     );
   });
 
@@ -1139,5 +1254,894 @@ describe('Helper-to-Human Contact Isolation & helper2helper Subthread Policy', (
     );
 
     storeVictim.dispose();
+  });
+
+  it('enforces two-scope grants (thread vs contact), notAfterEpoch bounds, independent expiry/revocation, and topology-first sidecar gating across policy, StitchSync, MessagingStore, and MCP', async () => {
+    const ownerA = await createPrismIdentity({ slug: 'owner-scope-a', carrier: 'browser' });
+    const ownerAMb = await createEd25519IpnsKeypair();
+    const humanB = await createPrismIdentity({ slug: 'human-scope-b', carrier: 'browser' });
+    const helperA = await createPrismIdentity({ slug: 'helper-scope-a', carrier: 'local' });
+    const helperAMb = await createEd25519IpnsKeypair();
+    const helperB = await createPrismIdentity({ slug: 'helper-scope-b', carrier: 'local' });
+    const helperBMb = await createEd25519IpnsKeypair();
+
+    // 1. Schema validation & planted negative controls for scope / threadId / notAfterEpoch
+    await assert.rejects(
+      () =>
+        createSignedHelperContactGrant({
+          ownerIdentity: ownerA,
+          helperPrismId: helperA.prismId,
+          recipientPrismId: humanB.prismId,
+          scope: 'thread',
+        }),
+      /ERR_THREAD_GRANT_REQUIRES_THREAD_ID/,
+    );
+    await assert.rejects(
+      () =>
+        createSignedHelperContactGrant({
+          ownerIdentity: ownerA,
+          helperPrismId: helperA.prismId,
+          recipientPrismId: humanB.prismId,
+          scope: 'contact',
+          threadId: 'thr-t',
+        }),
+      /ERR_CONTACT_GRANT_FORBIDS_THREAD_ID/,
+    );
+    await assert.rejects(
+      () =>
+        createSignedHelperContactGrant({
+          ownerIdentity: ownerA,
+          helperPrismId: helperA.prismId,
+          recipientPrismId: humanB.prismId,
+          scope: 'thread',
+          threadId: 'thr-t',
+          notAfterEpoch: 0,
+        }),
+      /ERR_INVALID_NOT_AFTER_EPOCH/,
+    );
+
+    const threadGrantT = await createSignedHelperContactGrant({
+      ownerIdentity: ownerA,
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'thread',
+      threadId: 'thr-t',
+      notAfterEpoch: 4,
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(threadGrantT.scope, 'thread');
+    assert.equal(threadGrantT.threadId, 'thr-t');
+    assert.equal(threadGrantT.notAfterEpoch, 4);
+
+    // Verify signed record + tampering negative control + verdant/envelope/2 zero ERR_KEY_ORDER
+    assert.equal(
+      (
+        await verifyHelperContactGrant({
+          grant: threadGrantT,
+          expectedOwnerPrismId: ownerA.prismId,
+          expectedScope: 'thread',
+          expectedThreadId: 'thr-t',
+          currentEpoch: 3,
+          revokedPrismIds: new Set(),
+        })
+      ).ok,
+      true,
+    );
+    const epochExpiredVerify = await verifyHelperContactGrant({
+      grant: threadGrantT,
+      expectedOwnerPrismId: ownerA.prismId,
+      expectedScope: 'thread',
+      expectedThreadId: 'thr-t',
+      currentEpoch: 5,
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(epochExpiredVerify.ok, false);
+    if (!epochExpiredVerify.ok) assert.match(epochExpiredVerify.reason, /ERR_HELPER_GRANT_EPOCH_EXPIRED/);
+
+    const tamperedThreadId = await verifyHelperContactGrant({
+      grant: { ...threadGrantT, threadId: 'thr-u' },
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(tamperedThreadId.ok, false);
+
+    const envThreadGrant = await createSignedEnvelopeV2(ownerA, {
+      deliveryClass: 'persistent',
+      payloadKind: 'catalog-pin',
+      destinationKeyId: humanB.prismId,
+      payload: {
+        relayPayload: {
+          type: HELPER_CONTACT_GRANT_SCHEMA,
+          helperContactGrant: threadGrantT,
+        },
+      },
+    });
+    const envThreadCheck = await verifyEnvelopeV2(envThreadGrant);
+    assert.equal(envThreadCheck.ok, true, envThreadCheck.ok ? undefined : envThreadCheck.reason);
+
+    // 2. Policy layer: thread-only grant admits covered exchange in T, leaves H absent from B's
+    //    Address Book, refuses second thread U (T2), and enforces notAfterEpoch on T
+    const threadT = {
+      id: 'thr-t',
+      mlsEpoch: 3,
+      participants: [
+        { prismId: humanB.prismId, kind: 'human' as const },
+        { prismId: helperA.prismId, kind: 'agent' as const, ownerPrismId: ownerA.prismId },
+      ],
+    };
+    const threadU = {
+      id: 'thr-u',
+      mlsEpoch: 1,
+      participants: [
+        { prismId: humanB.prismId, kind: 'human' as const },
+        { prismId: helperA.prismId, kind: 'agent' as const, ownerPrismId: ownerA.prismId },
+      ],
+    };
+    const humanOnlyChannel = {
+      id: 'thr-human-only',
+      mlsEpoch: 1,
+      participants: [
+        { prismId: ownerA.prismId, kind: 'human' as const },
+        { prismId: humanB.prismId, kind: 'human' as const },
+      ],
+    };
+
+    assert.deepEqual(
+      canHelperAccessThreadForHuman({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        viewerHumanIds: new Set([humanB.prismId]),
+        threadId: 'thr-t',
+        threadEpoch: 3,
+        helperContactGrants: [threadGrantT],
+        revokedPrismIds: new Set(),
+      }),
+      {
+        ok: true,
+        basis: 'owner-thread-grant',
+        grantId: threadGrantT.grantId,
+        ownerPrismId: ownerA.prismId,
+        threadId: 'thr-t',
+      },
+    );
+    assert.equal(
+      canHelperAccessThreadForHuman({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        viewerHumanIds: new Set([humanB.prismId]),
+        threadId: 'thr-u',
+        threadEpoch: 1,
+        helperContactGrants: [threadGrantT],
+        revokedPrismIds: new Set(),
+      }).ok,
+      false,
+    );
+
+    assert.deepEqual(
+      canHelperCommunicateInThread({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        thread: threadT,
+        helperContactGrants: [threadGrantT],
+        revokedPrismIds: new Set(),
+      }),
+      { ok: true, basis: 'owner-thread-grant' },
+    );
+
+    const addrBookWithThreadOnly = canHelperBeContactOfHuman({
+      helperPrismId: helperA.prismId,
+      helperOwnerPrismId: ownerA.prismId,
+      viewerHumanIds: new Set([humanB.prismId]),
+      helperContactGrants: [threadGrantT],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(addrBookWithThreadOnly.ok, false);
+    if (!addrBookWithThreadOnly.ok) {
+      assert.equal(addrBookWithThreadOnly.code, 'ERR_HELPER_CONTACT_UNAUTHORIZED');
+    }
+
+    const secondThreadRefused = canHelperCommunicateInThread({
+      helperPrismId: helperA.prismId,
+      helperOwnerPrismId: ownerA.prismId,
+      thread: threadU,
+      helperContactGrants: [threadGrantT],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(secondThreadRefused.ok, false);
+    if (!secondThreadRefused.ok) {
+      assert.equal(secondThreadRefused.code, 'ERR_HELPER_FOREIGN_HUMAN_CONTEXT');
+    }
+
+    const epochExceededRefused = canHelperCommunicateInThread({
+      helperPrismId: helperA.prismId,
+      helperOwnerPrismId: ownerA.prismId,
+      thread: { ...threadT, mlsEpoch: 5 },
+      helperContactGrants: [threadGrantT],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(epochExceededRefused.ok, false);
+    if (!epochExceededRefused.ok) {
+      assert.equal(epochExceededRefused.code, 'ERR_HELPER_GRANT_EPOCH_EXPIRED');
+    }
+
+    // 3. Independent expiry & revocation: expiring or revoking one grant NEVER removes rights
+    //    held under a separate still-valid grant (cross-scope AND same-scope independent grantIds!)
+    const contactGrantB = await createSignedHelperContactGrant({
+      ownerIdentity: ownerA,
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'contact',
+      revokedPrismIds: new Set(),
+    });
+    const revokeThreadGrantT = await createSignedHelperContactGrant({
+      ownerIdentity: ownerA,
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'thread',
+      threadId: 'thr-t',
+      revokedAt: new Date(Date.now() + 2000).toISOString(),
+    });
+    const revokeContactGrantB = await createSignedHelperContactGrant({
+      ownerIdentity: ownerA,
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'contact',
+      revokedAt: new Date(Date.now() + 2000).toISOString(),
+    });
+
+    // 3a. Revoking or epoch-expiring threadGrantT preserves contactGrantB (Address Book + T + U)
+    const grantsThreadRevoked = [contactGrantB, threadGrantT, revokeThreadGrantT];
+    assert.equal(
+      canHelperBeContactOfHuman({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        viewerHumanIds: new Set([humanB.prismId]),
+        helperContactGrants: grantsThreadRevoked,
+        revokedPrismIds: new Set(),
+      }).ok,
+      true,
+    );
+    assert.deepEqual(
+      canHelperCommunicateInThread({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        thread: { ...threadT, mlsEpoch: 5 },
+        helperContactGrants: grantsThreadRevoked,
+        revokedPrismIds: new Set(),
+      }),
+      { ok: true, basis: 'owner-contact-grant' },
+    );
+
+    // 3b. Revoking or time-expiring contactGrantB preserves threadGrantT on T while removing Address Book & U
+    const grantsContactRevoked = [contactGrantB, threadGrantT, revokeContactGrantB];
+    assert.equal(
+      canHelperBeContactOfHuman({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        viewerHumanIds: new Set([humanB.prismId]),
+        helperContactGrants: grantsContactRevoked,
+        revokedPrismIds: new Set(),
+      }).ok,
+      false,
+    );
+    assert.deepEqual(
+      canHelperCommunicateInThread({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        thread: threadT,
+        helperContactGrants: grantsContactRevoked,
+        revokedPrismIds: new Set(),
+      }),
+      { ok: true, basis: 'owner-thread-grant' },
+    );
+    assert.equal(
+      canHelperCommunicateInThread({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        thread: threadU,
+        helperContactGrants: grantsContactRevoked,
+        revokedPrismIds: new Set(),
+      }).ok,
+      false,
+    );
+
+    // 3c. Same-scope independent grants: targeted revocation or expiry of G1 preserves sibling G2 across repeated merges
+    const threadGrantT2 = await createSignedHelperContactGrant({
+      ownerIdentity: ownerA,
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'thread',
+      threadId: 'thr-t',
+      notAfterEpoch: 8,
+      revokedPrismIds: new Set(),
+    });
+    const revokeOnlyT1 = await createSignedHelperContactGrant({
+      ownerIdentity: ownerA,
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'thread',
+      threadId: 'thr-t',
+      grantId: threadGrantT.grantId,
+      revokedAt: new Date(Date.now() + 3000).toISOString(),
+    });
+    assert.equal(revokeOnlyT1.targetGrantId, threadGrantT.grantId);
+    const mergedOnce = selectLatestHelperContactGrants([threadGrantT, threadGrantT2, revokeOnlyT1]);
+    const mergedTwice = selectLatestHelperContactGrants(mergedOnce);
+    assert.equal(mergedTwice.some((g) => g.grantId === threadGrantT2.grantId && !g.revokedAt), true);
+    assert.deepEqual(
+      canHelperCommunicateInThread({
+        helperPrismId: helperA.prismId,
+        helperOwnerPrismId: ownerA.prismId,
+        thread: { ...threadT, mlsEpoch: 6 },
+        helperContactGrants: mergedTwice,
+        revokedPrismIds: new Set(),
+      }),
+      { ok: true, basis: 'owner-thread-grant' },
+    );
+
+    // 4. Sidecar / channel topology gate FIRST:
+    //    4a. Contact grant alone CANNOT authorize a helper post in a human-only channel!
+    const humanOnlyDeniedEvenWithContact = canHelperCommunicateInThread({
+      helperPrismId: helperA.prismId,
+      helperOwnerPrismId: ownerA.prismId,
+      thread: humanOnlyChannel,
+      helperContactGrants: [contactGrantB, threadGrantT],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(humanOnlyDeniedEvenWithContact.ok, false);
+    if (!humanOnlyDeniedEvenWithContact.ok) {
+      assert.equal(humanOnlyDeniedEvenWithContact.code, 'ERR_HELPER_HUMAN_ONLY_CHANNEL');
+    }
+
+    //    4b. Unparented helpers-only thread CANNOT qualify as C3 helper2helper just because it has 0 humans!
+    const unparentedValidate = validateHelperSubthread({
+      subthreadKind: 'helper2helper',
+      participants: [
+        { prismId: helperA.prismId, kind: 'agent', ownerPrismId: ownerA.prismId },
+        { prismId: helperB.prismId, kind: 'agent', ownerPrismId: humanB.prismId },
+      ],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(unparentedValidate.ok, false);
+    if (!unparentedValidate.ok) {
+      assert.equal(unparentedValidate.code, 'ERR_HELPER2HELPER_REQUIRES_PARENT_THREAD');
+    }
+    const unparentedNoSubkindChannel = canHelperCommunicateInThread({
+      helperPrismId: helperA.prismId,
+      helperOwnerPrismId: ownerA.prismId,
+      thread: {
+        id: 'thr-unparented-m2m',
+        participants: [
+          { prismId: helperA.prismId, kind: 'agent', ownerPrismId: ownerA.prismId },
+          { prismId: helperB.prismId, kind: 'agent', ownerPrismId: humanB.prismId },
+        ],
+      },
+      helperContactGrants: [],
+      revokedPrismIds: new Set(),
+    });
+    assert.equal(unparentedNoSubkindChannel.ok, false);
+    if (!unparentedNoSubkindChannel.ok) {
+      assert.equal(unparentedNoSubkindChannel.code, 'ERR_HELPER2HELPER_REQUIRES_PARENT_THREAD');
+    }
+    const unparentedRecordRefusal = threadRecordRefusal(
+      undefined,
+      {
+        id: 'thr-h2h-no-parent',
+        subthreadKind: 'helper2helper',
+        participants: [
+          { prismId: helperA.prismId, kind: 'agent', ownerPrismId: ownerA.prismId },
+          { prismId: helperB.prismId, kind: 'agent', ownerPrismId: humanB.prismId },
+        ],
+      },
+      helperA.prismId,
+    );
+    assert.match(unparentedRecordRefusal ?? '', /ERR_HELPER2HELPER_REQUIRES_PARENT_THREAD/);
+
+    // 5. End-to-end StitchSync + MessagingStore on Human B:
+    //    - Thread-only grant allows verified event in T (epoch 3 <= 4), leaves Helper A absent from
+    //      Human B's Address Book & peers, refuses DM creation, refuses second thread U, refuses T
+    //      at epoch 5, refuses human-only channel even with contact grant, AND full parented C3
+    //      helper2helper pipeline creates ZERO new human contacts!
+    const invA = await createHelperInviteLink({
+      ownerIdentity: ownerA,
+      ownerIpnsMailbox: ownerAMb.ipnsName,
+      label: 'Helper A',
+      scopes: ['chat'],
+      releaseSourceUrl: 'https://example.test/verdant/',
+      baseUrl: 'https://example.test/verdant/',
+    });
+    const reqA = await createSignedHelperJoinRequest({
+      invite: invA.payload.card,
+      helperIdentity: helperA,
+      helperIpnsMailbox: helperAMb.ipnsName,
+      helperHpkePublicKey: 'pk-scope-ha',
+    });
+    const authzA = await createSignedHelperAuthorization({
+      ownerIdentity: ownerA,
+      joinRequest: reqA,
+      revokedPrismIds: new Set(),
+    });
+    const humanBMb = await createEd25519IpnsKeypair();
+    const invB = await createHelperInviteLink({
+      ownerIdentity: humanB,
+      ownerIpnsMailbox: humanBMb.ipnsName,
+      label: 'Helper B',
+      scopes: ['chat'],
+      releaseSourceUrl: 'https://example.test/verdant/',
+      baseUrl: 'https://example.test/verdant/',
+    });
+    const reqB = await createSignedHelperJoinRequest({
+      invite: invB.payload.card,
+      helperIdentity: helperB,
+      helperIpnsMailbox: helperBMb.ipnsName,
+      helperHpkePublicKey: 'pk-scope-hb',
+    });
+    const authzB = await createSignedHelperAuthorization({
+      ownerIdentity: humanB,
+      joinRequest: reqB,
+      revokedPrismIds: new Set(),
+    });
+
+    const clientB = new VerdantStitchSyncClient();
+    (clientB as unknown as { identity: typeof humanB }).identity = humanB;
+    await clientB.ingestRelayMessage({ type: HELPER_AUTHORIZATION_SCHEMA, helperAuthorization: authzA });
+    await clientB.ingestRelayMessage({ type: HELPER_AUTHORIZATION_SCHEMA, helperAuthorization: authzB });
+    await clientB.ingestRelayMessage({ type: HELPER_CONTACT_GRANT_SCHEMA, helperContactGrant: threadGrantT });
+
+    // Seed threads T (epoch 3), U (epoch 1), human-only channel, and parented C3 helper2helper sidecar
+    const nowIso = new Date().toISOString();
+    await clientB.ingestRelayMessage({
+      type: 'verdant/thread-created/1',
+      thread: {
+        schema: 'verdant/universal-thread/1',
+        id: 'thr-t',
+        title: 'Covered Thread T',
+        cardinality: 'dyadic',
+        mlsEpoch: 3,
+        participants: [
+          { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+          { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+        ],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    });
+    await clientB.ingestRelayMessage({
+      type: 'verdant/thread-created/1',
+      thread: {
+        schema: 'verdant/universal-thread/1',
+        id: 'thr-u',
+        title: 'Second Thread U',
+        cardinality: 'dyadic',
+        mlsEpoch: 1,
+        participants: [
+          { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+          { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+        ],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    });
+    await clientB.ingestRelayMessage({
+      type: 'verdant/thread-created/1',
+      thread: {
+        schema: 'verdant/universal-thread/1',
+        id: 'thr-human-only',
+        title: 'Human Only Channel',
+        cardinality: 'dyadic',
+        mlsEpoch: 1,
+        participants: [
+          { prismId: ownerA.prismId, kind: 'human', label: 'Owner A' },
+          { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+        ],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    });
+
+    // Helper A MUST remain absent from Human B's peers & Address Book under thread-only grant!
+    assert.equal(clientB.getSnapshot().peers.some((p) => p.prismId === helperA.prismId), false);
+    const storeB = new VerdantMessagingStore({ persist: false, attachStitch: false });
+    const syncStoreB = () => {
+      const internal = storeB as unknown as { stitchSnap: unknown; recompute: () => void };
+      internal.stitchSnap = { ...clientB.getSnapshot(), localPrismId: humanB.prismId };
+      internal.recompute();
+    };
+    syncStoreB();
+    assert.equal(
+      storeB.getSnapshot().contacts.some((c) => c.prismId === helperA.prismId),
+      false,
+      'thread-only grant must leave Helper A absent from Human B Address Book',
+    );
+    // Zero DM permission & refusal on second thread U in MessagingStore
+    assert.throws(
+      () =>
+        storeB.createThread({
+          title: 'DM with thread-only helper',
+          participants: [{ prismId: helperA.prismId, name: 'Helper A', kind: 'agent', ownerPrismId: ownerA.prismId }],
+        }),
+      /ERR_HELPER_CONTACT_UNAUTHORIZED/,
+    );
+    const addToSecondThread = await storeB.addParticipantToThread('thr-u', {
+      id: `contact-${helperA.prismId}`,
+      prismId: helperA.prismId,
+      name: 'Helper A',
+      kind: 'agent',
+      ownerPrismId: ownerA.prismId,
+      tagline: 'Foreign helper',
+    });
+    assert.equal(addToSecondThread.ok, false);
+    assert.match(addToSecondThread.error ?? '', /ERR_HELPER_CONTACT_UNAUTHORIZED/);
+    // Creating an unparented helper2helper sidecar in MessagingStore is refused!
+    assert.throws(
+      () =>
+        storeB.createThread({
+          title: 'Unparented C3 sidecar',
+          subthreadKind: 'helper2helper',
+          participants: [
+            { prismId: helperA.prismId, name: 'Helper A', kind: 'agent', ownerPrismId: ownerA.prismId },
+            { prismId: helperB.prismId, name: 'Helper B', kind: 'agent', ownerPrismId: humanB.prismId },
+          ],
+        }),
+      /ERR_HELPER2HELPER_REQUIRES_PARENT_THREAD/,
+    );
+
+    // Positive event in T (epoch 3 <= 4) accepted by StitchSync; second thread U refused!
+    const evInT = await createSignedStitchThreadEvent({
+      identity: helperA,
+      threadId: 'thr-t',
+      kind: 'message',
+      senderKind: 'agent',
+      mlsEpoch: 3,
+      body: 'Covered exchange inside thread T.',
+    });
+    const resInT = await clientB.ingestRelayMessage({ type: 'verdant/thread-event/1', event: evInT });
+    assert.equal(resInT.accepted, true, resInT.reason);
+
+    const evInU = await createSignedStitchThreadEvent({
+      identity: helperA,
+      threadId: 'thr-u',
+      kind: 'message',
+      senderKind: 'agent',
+      mlsEpoch: 1,
+      body: 'Unauthorized attempt in second thread U.',
+    });
+    const resInU = await clientB.ingestRelayMessage({ type: 'verdant/thread-event/1', event: evInU });
+    assert.equal(resInU.accepted, false);
+    assert.match(resInU.reason ?? '', /ERR_HELPER_FOREIGN_HUMAN_CONTEXT/);
+
+    // Advance T's signed roster to epoch 5 (> notAfterEpoch=4) -> subsequent post in T is REFUSED!
+    await clientB.ingestRelayMessage({
+      type: 'verdant/thread-updated/1',
+      thread: {
+        schema: 'verdant/universal-thread/1',
+        id: 'thr-t',
+        title: 'Covered Thread T',
+        cardinality: 'dyadic',
+        mlsEpoch: 5,
+        participants: [
+          { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+          { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+        ],
+        createdAt: nowIso,
+        updatedAt: new Date(Date.now() + 1000).toISOString(),
+      },
+    });
+    const evInTEpoch5 = await createSignedStitchThreadEvent({
+      identity: helperA,
+      threadId: 'thr-t',
+      kind: 'message',
+      senderKind: 'agent',
+      mlsEpoch: 5,
+      body: 'Post after notAfterEpoch must fail.',
+    });
+    const resInTEpoch5 = await clientB.ingestRelayMessage({ type: 'verdant/thread-event/1', event: evInTEpoch5 });
+    assert.equal(resInTEpoch5.accepted, false);
+    assert.match(resInTEpoch5.reason ?? '', /ERR_HELPER_GRANT_EPOCH_EXPIRED/);
+
+    // Planted negative control: even if the event lies about mlsEpoch=3 on a signed epoch-5 roster,
+    // StitchSync evaluates against the thread's signed mlsEpoch and refuses!
+    const evDowngradedEpoch = await createSignedStitchThreadEvent({
+      identity: helperA,
+      threadId: 'thr-t',
+      kind: 'message',
+      senderKind: 'agent',
+      mlsEpoch: 3,
+      body: 'Forged lower event epoch must still fail against signed roster epoch 5.',
+    });
+    const resDowngradedEpoch = await clientB.ingestRelayMessage({
+      type: 'verdant/thread-event/1',
+      event: evDowngradedEpoch,
+    });
+    assert.equal(resDowngradedEpoch.accepted, false);
+    assert.match(resDowngradedEpoch.reason ?? '', /ERR_HELPER_GRANT_EPOCH_EXPIRED/);
+
+    // Owner StitchSync API: granting both contact + thread scope and revoking ONLY the thread grant
+    // leaves the separate valid contact grant active in clientA's snapshot!
+    const clientA = new VerdantStitchSyncClient();
+    const clientAInternal = clientA as unknown as {
+      identity: typeof ownerA;
+      ensureIdentity: () => Promise<typeof ownerA>;
+      publishToTransports: (_cfg: unknown, _id: unknown, p: unknown) => Promise<{ ok: boolean }>;
+    };
+    clientAInternal.identity = ownerA;
+    clientAInternal.ensureIdentity = async () => ownerA;
+    clientAInternal.publishToTransports = async () => ({ ok: true });
+    await clientA.ingestRelayMessage({ type: HELPER_AUTHORIZATION_SCHEMA, helperAuthorization: authzA });
+    const cGrantRes = await clientA.grantHelperContactToHuman({
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'contact',
+    });
+    const tGrantRes = await clientA.grantHelperContactToHuman({
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'thread',
+      threadId: 'thr-t',
+      notAfterEpoch: 4,
+    });
+    assert.equal(cGrantRes.ok, true);
+    assert.equal(tGrantRes.ok, true);
+    const revTRes = await clientA.revokeHelperContactGrant({
+      helperPrismId: helperA.prismId,
+      recipientPrismId: humanB.prismId,
+      scope: 'thread',
+      threadId: 'thr-t',
+      grantId: tGrantRes.grant!.grantId,
+    });
+    assert.equal(revTRes.ok, true);
+    assert.equal(
+      clientA
+        .getSnapshot()
+        .helperContactGrants.some((g) => g.grantId === cGrantRes.grant!.grantId && !g.revokedAt),
+      true,
+      'revoking a thread grant via StitchSync must preserve a separate still-valid contact grant',
+    );
+
+    // Full parented C3 helper2helper pipeline completes with ZERO new human contacts!
+    const contactsBeforePipeline = storeB.getSnapshot().contacts.map((c) => c.prismId).sort();
+    const peersBeforePipeline = clientB.getSnapshot().peers.map((p) => p.prismId).sort();
+    await clientB.ingestRelayMessage({
+      type: 'verdant/thread-created/1',
+      thread: {
+        schema: 'verdant/universal-thread/1',
+        id: 'thr-h2h-sidecar',
+        title: 'Helper2Helper Pipeline Sidecar',
+        cardinality: 'dyadic',
+        mlsEpoch: 1,
+        parentThreadId: 'thr-t',
+        subthreadKind: 'helper2helper',
+        participants: [
+          { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+          { prismId: helperB.prismId, kind: 'agent', label: 'Helper B', ownerPrismId: humanB.prismId },
+        ],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    });
+    const h2hEvA = await createSignedStitchThreadEvent({
+      identity: helperA,
+      threadId: 'thr-h2h-sidecar',
+      kind: 'message',
+      senderKind: 'agent',
+      mlsEpoch: 1,
+      body: 'Step 1 from Helper A',
+    });
+    const h2hEvB = await createSignedStitchThreadEvent({
+      identity: helperB,
+      threadId: 'thr-h2h-sidecar',
+      kind: 'message',
+      senderKind: 'agent',
+      mlsEpoch: 1,
+      body: 'Step 2 complete from Helper B',
+    });
+    assert.equal((await clientB.ingestRelayMessage({ type: 'verdant/thread-event/1', event: h2hEvA })).accepted, true);
+    assert.equal((await clientB.ingestRelayMessage({ type: 'verdant/thread-event/1', event: h2hEvB })).accepted, true);
+    syncStoreB();
+    assert.deepEqual(
+      storeB.getSnapshot().contacts.map((c) => c.prismId).sort(),
+      contactsBeforePipeline,
+      'completing parented helper2helper pipeline must create ZERO new human contacts',
+    );
+    assert.deepEqual(
+      clientB.getSnapshot().peers.map((p) => p.prismId).sort(),
+      peersBeforePipeline,
+      'completing parented helper2helper pipeline must NOT add foreign helpers to peers',
+    );
+
+    // Even AFTER Owner A grants a full contact grant, posting to a human-only channel is STILL refused!
+    await clientB.ingestRelayMessage({ type: HELPER_CONTACT_GRANT_SCHEMA, helperContactGrant: contactGrantB });
+    const evInHumanOnly = await createSignedStitchThreadEvent({
+      identity: helperA,
+      threadId: 'thr-human-only',
+      kind: 'message',
+      senderKind: 'agent',
+      mlsEpoch: 1,
+      body: 'Contact grant must NOT bypass human-only channel topology gate.',
+    });
+    const resHumanOnly = await clientB.ingestRelayMessage({ type: 'verdant/thread-event/1', event: evInHumanOnly });
+    assert.equal(resHumanOnly.accepted, false);
+    assert.match(resHumanOnly.reason ?? '', /ERR_HELPER_HUMAN_ONLY_CHANNEL/);
+
+    storeB.dispose();
+
+    // 6. MCP end-to-end verification of scope: 'thread', second thread U refusal, notAfterEpoch
+    //    expiry, unparented C3 refusal, and human-only channel refusal even with contact grant!
+    const tmp = mkdtempSync(join(tmpdir(), 'verdant-helper-scope-mcp-'));
+    try {
+      const ipnsRouter = new Map<string, Uint8Array>();
+      const sharedFetch = (async (input: string | URL, init?: RequestInit) => {
+        const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : String(input));
+        if (u.pathname.startsWith('/routing/v1/ipns/')) {
+          const name = decodeURIComponent(u.pathname.slice('/routing/v1/ipns/'.length));
+          if (init?.method === 'PUT') {
+            ipnsRouter.set(name, new Uint8Array(init.body as ArrayBuffer));
+            return new Response(null, { status: 200 });
+          }
+          const rec = ipnsRouter.get(name);
+          return rec ? new Response(rec.slice(), { status: 200 }) : new Response('not found', { status: 404 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const dataDir = join(tmp, 'helper-a-scope-mcp');
+      const runtime = new VerdantMcpRuntime({
+        cwd: tmp,
+        dataDir,
+        custodyDir: join(tmp, 'helper-a-scope-custody'),
+        delegatedRoutingUrl: 'https://routing.test',
+        fetchImpl: sharedFetch,
+        followedMailboxes: [ownerAMb.ipnsName],
+        owners: [{ role: ownerA.prismId, publicKeyXY: [ownerA.publicKeyJwk.x!, ownerA.publicKeyJwk.y!] }],
+      });
+      writeFileSync(join(dataDir, 'identity.json'), `${JSON.stringify(helperA, null, 2)}\n`);
+      writeFileSync(
+        join(dataDir, 'ipns-mailbox-key.json'),
+        `${JSON.stringify({ ipnsName: helperAMb.ipnsName, publicKeyJwk: helperAMb.publicKeyJwk, privateKeyJwk: helperAMb.privateKeyJwk }, null, 2)}\n`,
+      );
+      writeFileSync(join(dataDir, 'helper-authorization.json'), `${JSON.stringify(authzA, null, 2)}\n`);
+
+      // Seed threads T (epoch 3), U (epoch 1), and human-only channel on Helper A's MCP disk
+      const writeThr = (id: string, mlsEpoch: number, participants: Array<{ prismId: string; kind: 'human' | 'agent'; label: string; ownerPrismId?: string }>) =>
+        writeFileSync(
+          join(dataDir, 'threads', `${id}.json`),
+          `${JSON.stringify({
+            schema: 'verdant/universal-thread/1',
+            id,
+            title: id,
+            cardinality: 'dyadic',
+            mlsEpoch,
+            participants,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }, null, 2)}\n`,
+        );
+      writeThr('thr-t', 3, [
+        { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+        { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+      ]);
+      writeThr('thr-u', 1, [
+        { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+        { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+      ]);
+      writeThr('thr-human-only', 1, [
+        { prismId: ownerA.prismId, kind: 'human', label: 'Owner A' },
+        { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+      ]);
+
+      // Publish scope: 'thread' (thr-t, notAfterEpoch: 4) on Owner A's IPNS mailbox and sync Helper A
+      const ownerMailbox = new VerdantIpnsMailboxClient({
+        routingUrl: 'https://routing.test',
+        fetchImpl: sharedFetch,
+        initialState: { schema: 'verdant/ipns-mailbox-state/1', keypair: ownerAMb, sequence: 0 },
+      });
+      await ownerMailbox.ensureMailboxState();
+      await ownerMailbox.publishEnvelope(ownerA, {
+        destinationKeyId: humanB.prismId,
+        payloadKind: 'catalog-pin',
+        payload: {
+          relayPayload: {
+            type: HELPER_CONTACT_GRANT_SCHEMA,
+            helperContactGrant: threadGrantT,
+          },
+        },
+      });
+      await runtime.syncFromPublicIpnsMailboxes();
+
+      // Positive send in T (epoch 3 <= 4)
+      const mcpSendT = await runtime.callTool('verdant_thread_send', {
+        threadId: 'thr-t',
+        kind: 'message',
+        body: 'Allowed in covered thread T.',
+      });
+      assert.equal(mcpSendT.isError, false, mcpSendT.content[0].text);
+
+      // Refusal in second thread U
+      const mcpSendU = await runtime.callTool('verdant_thread_send', {
+        threadId: 'thr-u',
+        kind: 'message',
+        body: 'Must be refused in second thread U.',
+      });
+      assert.equal(mcpSendU.isError, true);
+      assert.match(mcpSendU.content[0].text, /ERR_HELPER_FOREIGN_HUMAN_CONTEXT/);
+
+      // Refusal to open new DM thread with Human B under thread-only grant
+      const mcpDmCreate = await runtime.callTool('verdant_thread_create', {
+        title: 'Unauthorized DM',
+        cardinality: 'dyadic',
+        participants: [
+          { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+          { prismId: helperA.prismId, kind: 'agent', label: 'Helper A' },
+        ],
+      });
+      assert.equal(mcpDmCreate.isError, true);
+      assert.match(mcpDmCreate.content[0].text, /ERR_HELPER_FOREIGN_HUMAN_CONTEXT/);
+
+      // Refusal to create unparented helper2helper sidecar (both explicit subthreadKind and unparented cross-owner M2M)
+      const mcpUnparentedH2h = await runtime.callTool('verdant_thread_create', {
+        title: 'Unparented Helper2Helper',
+        cardinality: 'dyadic',
+        subthreadKind: 'helper2helper',
+        participants: [
+          { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+          { prismId: helperB.prismId, kind: 'agent', label: 'Helper B', ownerPrismId: humanB.prismId },
+        ],
+      });
+      assert.equal(mcpUnparentedH2h.isError, true);
+      assert.match(mcpUnparentedH2h.content[0].text, /ERR_HELPER2HELPER_REQUIRES_PARENT_THREAD/);
+
+      const mcpUnparentedM2m = await runtime.callTool('verdant_thread_create', {
+        title: 'Unparented Cross-Owner Helpers Only',
+        cardinality: 'dyadic',
+        participants: [
+          { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+          { prismId: helperB.prismId, kind: 'agent', label: 'Helper B', ownerPrismId: humanB.prismId },
+        ],
+      });
+      assert.equal(mcpUnparentedM2m.isError, true);
+      assert.match(mcpUnparentedM2m.content[0].text, /ERR_HELPER2HELPER_REQUIRES_PARENT_THREAD/);
+
+      // Advance T's signed roster epoch to 5 (> notAfterEpoch=4) -> MCP refuses send!
+      writeThr('thr-t', 5, [
+        { prismId: humanB.prismId, kind: 'human', label: 'Human B' },
+        { prismId: helperA.prismId, kind: 'agent', label: 'Helper A', ownerPrismId: ownerA.prismId },
+      ]);
+      const mcpSendTExpired = await runtime.callTool('verdant_thread_send', {
+        threadId: 'thr-t',
+        kind: 'message',
+        body: 'Must fail after notAfterEpoch.',
+      });
+      assert.equal(mcpSendTExpired.isError, true);
+      assert.match(mcpSendTExpired.content[0].text, /ERR_HELPER_GRANT_EPOCH_EXPIRED/);
+
+      // Even after Owner A publishes a full contact grant, human-only channel STILL refuses!
+      await ownerMailbox.publishEnvelope(ownerA, {
+        destinationKeyId: humanB.prismId,
+        payloadKind: 'catalog-pin',
+        payload: {
+          relayPayload: {
+            type: HELPER_CONTACT_GRANT_SCHEMA,
+            helperContactGrant: contactGrantB,
+          },
+        },
+      });
+      await runtime.syncFromPublicIpnsMailboxes();
+      const mcpHumanOnly = await runtime.callTool('verdant_thread_send', {
+        threadId: 'thr-human-only',
+        kind: 'message',
+        body: 'Contact grant must NOT authorize human-only channel post.',
+      });
+      assert.equal(mcpHumanOnly.isError, true);
+      assert.match(mcpHumanOnly.content[0].text, /ERR_HELPER_HUMAN_ONLY_CHANNEL/);
+
+      // And expired threadGrantT does NOT block the separate still-valid contactGrantB on thr-t (epoch 5)!
+      const mcpSendTViaContact = await runtime.callTool('verdant_thread_send', {
+        threadId: 'thr-t',
+        kind: 'message',
+        body: 'Still allowed via independent contact grant after thread grant epoch expiry.',
+      });
+      assert.equal(mcpSendTViaContact.isError, false, mcpSendTViaContact.content[0].text);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

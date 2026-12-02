@@ -250,13 +250,183 @@ theorem{
 }
 
 definition{
+  name: decideScopedHelperContact,
+  parameters: [viewerIsOwner : Nat, hasContactGrant : Nat, hasThreadGrant : Nat, helperRevoked : Nat],
+  result: Nat,
+  body: (if (helperRevoked =? 1) then 90 else (if (viewerIsOwner =? 1) then 1 else (if (hasContactGrant =? 1) then 1 else 96)))
+}
+
+definition{
+  name: breaks_thread_only_grant_never_admits_contact,
+  parameters: [hasThreadGrant : Nat, helperRevoked : Nat],
+  result: Bool,
+  body: ((decideScopedHelperContact 0 0 hasThreadGrant helperRevoked) =? 1)
+}
+
+theorem{
+  name: thread_only_grant_never_admits_contact,
+  parameters: [hasThreadGrant : Nat, helperRevoked : Nat],
+  statement: ((breaks_thread_only_grant_never_admits_contact hasThreadGrant helperRevoked) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_thread_only_grant_never_admits_contact, decideScopedHelperContact]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_revoking_thread_grant_preserves_contact_grant,
+  parameters: [viewerIsOwner : Nat],
+  result: Bool,
+  body: (not ((decideScopedHelperContact viewerIsOwner 1 0 0) =? 1))
+}
+
+theorem{
+  name: revoking_thread_grant_preserves_contact_grant,
+  parameters: [viewerIsOwner : Nat],
+  statement: ((breaks_revoking_thread_grant_preserves_contact_grant viewerIsOwner) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_revoking_thread_grant_preserves_contact_grant, decideScopedHelperContact]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: decideScopedHelperChannel,
+  parameters: [channelKind : Nat, helperIsMember : Nat, parentedSidecar : Nat, targetIsOwnHuman : Nat, hasContactGrant : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat, helperRevoked : Nat],
+  result: Nat,
+  body: (if (helperRevoked =? 1) then 90 else (if (helperIsMember =? 0) then 98 else (if (channelKind =? 1) then (if (parentedSidecar =? 1) then 1 else 99) else (if (targetIsOwnHuman =? 1) then 1 else (if (hasContactGrant =? 1) then 1 else (if (hasMatchingThreadGrant =? 1) then (if (epochWithinBound =? 1) then 1 else 100) else 97))))))
+}
+
+definition{
+  name: breaks_contact_grant_never_admits_human_only_channel,
+  parameters: [channelKind : Nat, parentedSidecar : Nat, targetIsOwnHuman : Nat, hasContactGrant : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  result: Bool,
+  body: (not ((decideScopedHelperChannel channelKind 0 parentedSidecar targetIsOwnHuman hasContactGrant hasMatchingThreadGrant epochWithinBound 0) =? 98))
+}
+
+theorem{
+  name: contact_grant_never_admits_human_only_channel,
+  parameters: [channelKind : Nat, parentedSidecar : Nat, targetIsOwnHuman : Nat, hasContactGrant : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  statement: ((breaks_contact_grant_never_admits_human_only_channel channelKind parentedSidecar targetIsOwnHuman hasContactGrant hasMatchingThreadGrant epochWithinBound) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_contact_grant_never_admits_human_only_channel, decideScopedHelperChannel]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_unparented_helper2helper_sidecar_refused,
+  parameters: [targetIsOwnHuman : Nat, hasContactGrant : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  result: Bool,
+  body: (not ((decideScopedHelperChannel 1 1 0 targetIsOwnHuman hasContactGrant hasMatchingThreadGrant epochWithinBound 0) =? 99))
+}
+
+theorem{
+  name: unparented_helper2helper_sidecar_refused,
+  parameters: [targetIsOwnHuman : Nat, hasContactGrant : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  statement: ((breaks_unparented_helper2helper_sidecar_refused targetIsOwnHuman hasContactGrant hasMatchingThreadGrant epochWithinBound) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_unparented_helper2helper_sidecar_refused, decideScopedHelperChannel]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_parented_helper2helper_sidecar_admitted,
+  parameters: [targetIsOwnHuman : Nat, hasContactGrant : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  result: Bool,
+  body: (not ((decideScopedHelperChannel 1 1 1 targetIsOwnHuman hasContactGrant hasMatchingThreadGrant epochWithinBound 0) =? 1))
+}
+
+theorem{
+  name: parented_helper2helper_sidecar_admitted,
+  parameters: [targetIsOwnHuman : Nat, hasContactGrant : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  statement: ((breaks_parented_helper2helper_sidecar_admitted targetIsOwnHuman hasContactGrant hasMatchingThreadGrant epochWithinBound) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_parented_helper2helper_sidecar_admitted, decideScopedHelperChannel]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_matching_thread_grant_admits_covered_thread,
+  parameters: [parentedSidecar : Nat],
+  result: Bool,
+  body: (not ((decideScopedHelperChannel 0 1 parentedSidecar 0 0 1 1 0) =? 1))
+}
+
+theorem{
+  name: matching_thread_grant_admits_covered_thread,
+  parameters: [parentedSidecar : Nat],
+  statement: ((breaks_matching_thread_grant_admits_covered_thread parentedSidecar) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_matching_thread_grant_admits_covered_thread, decideScopedHelperChannel]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_thread_grant_refuses_second_thread,
+  parameters: [parentedSidecar : Nat, epochWithinBound : Nat, helperRevoked : Nat],
+  result: Bool,
+  body: ((decideScopedHelperChannel 0 1 parentedSidecar 0 0 0 epochWithinBound helperRevoked) =? 1)
+}
+
+theorem{
+  name: thread_grant_refuses_second_thread,
+  parameters: [parentedSidecar : Nat, epochWithinBound : Nat, helperRevoked : Nat],
+  statement: ((breaks_thread_grant_refuses_second_thread parentedSidecar epochWithinBound helperRevoked) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_thread_grant_refuses_second_thread, decideScopedHelperChannel]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_expired_thread_grant_epoch_refused,
+  parameters: [parentedSidecar : Nat],
+  result: Bool,
+  body: (not ((decideScopedHelperChannel 0 1 parentedSidecar 0 0 1 0 0) =? 100))
+}
+
+theorem{
+  name: expired_thread_grant_epoch_refused,
+  parameters: [parentedSidecar : Nat],
+  statement: ((breaks_expired_thread_grant_epoch_refused parentedSidecar) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_expired_thread_grant_epoch_refused, decideScopedHelperChannel]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
+  name: breaks_expired_or_revoked_thread_grant_preserves_contact_channel,
+  parameters: [parentedSidecar : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  result: Bool,
+  body: (not ((decideScopedHelperChannel 0 1 parentedSidecar 0 1 hasMatchingThreadGrant epochWithinBound 0) =? 1))
+}
+
+theorem{
+  name: expired_or_revoked_thread_grant_preserves_contact_channel,
+  parameters: [parentedSidecar : Nat, hasMatchingThreadGrant : Nat, epochWithinBound : Nat],
+  statement: ((breaks_expired_or_revoked_thread_grant_preserves_contact_channel parentedSidecar hasMatchingThreadGrant epochWithinBound) = false),
+  proof: linear_arithmetic{
+    definitions: [breaks_expired_or_revoked_thread_grant_preserves_contact_channel, decideScopedHelperChannel]
+  },
+  axioms: [Quot.sound, propext]
+}
+
+definition{
   name: formatHelperGrantCode,
   parameters: [code : Nat, capTok : Bytes],
   result: Bytes,
   body: (if (code =? 1) then (prim append 0x616c6c6f7709 capTok : Bytes) else
     (if (code =? 90) then 0x726566757365643a2068656c706572207265766f6b6564 else
     (if (code =? 96) then 0x726566757365643a2068656c70657220636f6e74616374207265717569726573206f776e657220617574686f72697a6174696f6e else
-    0x726566757365643a2068656c706572207265737472696374656420746f206f776e2068756d616e20636f6e74657874)))
+    (if (code =? 98) then 0x726566757365643a2068656c706572206e6f742061646d697474656420746f2068756d616e2d6f6e6c79206368616e6e656c else
+    (if (code =? 99) then 0x726566757365643a2068656c7065723268656c706572207369646563617220726571756972657320706172656e7420746872656164 else
+    (if (code =? 100) then 0x726566757365643a2068656c70657220746872656164206772616e742065706f63682065787069726564 else
+    0x726566757365643a2068656c706572207265737472696374656420746f206f776e2068756d616e20636f6e74657874))))))
 }
 
 definition{
@@ -271,6 +441,14 @@ definition{
       (let authTok : Bytes := (VerdantUI.Protocol::field0 r2);
       (let revTok : Bytes := (VerdantUI.Protocol::afterField0 r2);
       (formatHelperGrantCode (decideHelperContactAdmission (VerdantUI.Protocol::parseBoolBit ownTok) (VerdantUI.Protocol::parseBoolBit authTok) (VerdantUI.Protocol::parseBoolBit revTok)) oTok)))))
+    else (if (VerdantUI.Protocol::bytesEq oTok 0x68656c7065722d636f6e746163742d73636f706564) then
+      (let ownTok : Bytes := (VerdantUI.Protocol::field0 r1);
+      (let r2 : Bytes := (VerdantUI.Protocol::afterField0 r1);
+      (let contactTok : Bytes := (VerdantUI.Protocol::field0 r2);
+      (let r3 : Bytes := (VerdantUI.Protocol::afterField0 r2);
+      (let threadTok : Bytes := (VerdantUI.Protocol::field0 r3);
+      (let revTok : Bytes := (VerdantUI.Protocol::afterField0 r3);
+      (formatHelperGrantCode (decideScopedHelperContact (VerdantUI.Protocol::parseBoolBit ownTok) (VerdantUI.Protocol::parseBoolBit contactTok) (VerdantUI.Protocol::parseBoolBit threadTok) (VerdantUI.Protocol::parseBoolBit revTok)) oTok)))))))
     else (if (VerdantUI.Protocol::bytesEq oTok 0x68656c7065722d6368616e6e656c) then
       (let chTok : Bytes := (VerdantUI.Protocol::field0 r1);
       (let r2 : Bytes := (VerdantUI.Protocol::afterField0 r1);
@@ -280,12 +458,29 @@ definition{
       (let revTok : Bytes := (VerdantUI.Protocol::afterField0 r3);
       (let chKind : Nat := (if (VerdantUI.Protocol::bytesEq chTok 0x68656c7065723268656c706572) then 1 else 0);
       (formatHelperGrantCode (decideHelperChannel chKind (VerdantUI.Protocol::parseBoolBit ownHumanTok) (VerdantUI.Protocol::parseBoolBit crossAuthTok) (VerdantUI.Protocol::parseBoolBit revTok)) chTok))))))))
+    else (if (VerdantUI.Protocol::bytesEq oTok 0x68656c7065722d6368616e6e656c2d73636f706564) then
+      (let chTok : Bytes := (VerdantUI.Protocol::field0 r1);
+      (let r2 : Bytes := (VerdantUI.Protocol::afterField0 r1);
+      (let memTok : Bytes := (VerdantUI.Protocol::field0 r2);
+      (let r3 : Bytes := (VerdantUI.Protocol::afterField0 r2);
+      (let parTok : Bytes := (VerdantUI.Protocol::field0 r3);
+      (let r4 : Bytes := (VerdantUI.Protocol::afterField0 r3);
+      (let ownHumanTok : Bytes := (VerdantUI.Protocol::field0 r4);
+      (let r5 : Bytes := (VerdantUI.Protocol::afterField0 r4);
+      (let contactTok : Bytes := (VerdantUI.Protocol::field0 r5);
+      (let r6 : Bytes := (VerdantUI.Protocol::afterField0 r5);
+      (let matchThreadTok : Bytes := (VerdantUI.Protocol::field0 r6);
+      (let r7 : Bytes := (VerdantUI.Protocol::afterField0 r6);
+      (let epochTok : Bytes := (VerdantUI.Protocol::field0 r7);
+      (let revTok : Bytes := (VerdantUI.Protocol::afterField0 r7);
+      (let chKind : Nat := (if (VerdantUI.Protocol::bytesEq chTok 0x68656c7065723268656c706572) then 1 else 0);
+      (formatHelperGrantCode (decideScopedHelperChannel chKind (VerdantUI.Protocol::parseBoolBit memTok) (VerdantUI.Protocol::parseBoolBit parTok) (VerdantUI.Protocol::parseBoolBit ownHumanTok) (VerdantUI.Protocol::parseBoolBit contactTok) (VerdantUI.Protocol::parseBoolBit matchThreadTok) (VerdantUI.Protocol::parseBoolBit epochTok) (VerdantUI.Protocol::parseBoolBit revTok)) chTok))))))))))))))))
     else
       (let cTok : Bytes := (VerdantUI.Protocol::field0 r1);
       (let r2 : Bytes := (VerdantUI.Protocol::afterField0 r1);
       (let offTok : Bytes := (VerdantUI.Protocol::field0 r2);
       (let denTok : Bytes := (VerdantUI.Protocol::afterField0 r2);
-      (formatGrantCode (decideGrant (encodeOrgan oTok) (encodeCapability cTok) (VerdantUI.Protocol::parseBoolBit offTok) (VerdantUI.Protocol::parseBoolBit denTok)) cTok)))))))))
+      (formatGrantCode (decideGrant (encodeOrgan oTok) (encodeCapability cTok) (VerdantUI.Protocol::parseBoolBit offTok) (VerdantUI.Protocol::parseBoolBit denTok)) cTok)))))))))))
 }
 
 definition{

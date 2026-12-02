@@ -51,6 +51,42 @@ Feature: verdant-ui-prism
     When a helper attempts to communicate in a foreign human context without owner authorization
     Then the holo refuses with "refused: helper restricted to own human context"
 
+  @VUI-HELPER-SCOPE-01 @build
+  Scenario: Scoped thread grants admit their bound thread, preserve separate valid grants across revocation/expiry, and require parented helper2helper sidecars
+    Given VerdantUI.Grants in app/src/VerdantUI/Grants.lex.tex
+    When prism-code check proves revoking_thread_grant_preserves_contact_grant, parented_helper2helper_sidecar_admitted, matching_thread_grant_admits_covered_thread, and expired_or_revoked_thread_grant_preserves_contact_channel
+    Then valid thread grants admit their bound thread, separate valid grants survive independent expiry or revocation, and parented helper2helper sidecars succeed
+
+  @VUI-HELPER-SCOPE-CONTACT-REFUSE-01 @build @rejects
+  Scenario: A thread-only grant never admits a foreign helper into a human's Address Book
+    Given VerdantUI.Grants
+    When a human holds only a thread-scoped grant for another human's helper and checks Address Book admission
+    Then the holo refuses with "refused: helper contact requires owner authorization"
+
+  @VUI-HELPER-SCOPE-THREAD-REFUSE-01 @build @rejects
+  Scenario: A thread-only grant bound to thread T refuses exchanges in a second thread U
+    Given VerdantUI.Grants
+    When a helper with only a thread grant for thread T attempts to communicate in a different thread U
+    Then the holo refuses with "refused: helper restricted to own human context"
+
+  @VUI-HELPER-EPOCH-REFUSE-01 @build @rejects
+  Scenario: A thread-scoped grant whose notAfterEpoch is exceeded by the thread's signed roster epoch is refused
+    Given VerdantUI.Grants
+    When a helper attempts to use a thread-scoped grant after the thread roster epoch passes notAfterEpoch
+    Then the holo refuses with "refused: helper thread grant epoch expired"
+
+  @VUI-HELPER-HUMAN-ONLY-REFUSE-01 @build @rejects
+  Scenario: Contact permission alone cannot authorize a helper post in a human-only channel
+    Given VerdantUI.Grants
+    When a helper holding contact permission attempts to post in a human-only channel where it is not a member
+    Then the holo refuses with "refused: helper not admitted to human-only channel"
+
+  @VUI-HELPER-SIDECAR-PARENT-REFUSE-01 @build @rejects
+  Scenario: An unparented helpers-only thread cannot qualify as a helper2helper sidecar subthread
+    Given VerdantUI.Grants
+    When helpers attempt to classify an unparented conversation missing parentThreadId as a helper2helper sidecar
+    Then the holo refuses with "refused: helper2helper sidecar requires parent thread"
+
   @VUI-COMPARTMENT-01 @build
   Scenario: Personal Prisms stay visible in personal space while private work Prisms stay hidden
     Given VerdantUI.Compartment in app/src/VerdantUI/Compartment.lex.tex

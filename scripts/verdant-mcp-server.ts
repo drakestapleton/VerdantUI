@@ -1441,6 +1441,8 @@ export class VerdantMcpRuntime {
       helperPrismId: id.prismId,
       helperOwnerPrismId: localOwnerPrismId,
       thread: {
+        mlsEpoch: 1,
+        parentThreadId: params.parentThreadId,
         subthreadKind: params.subthreadKind,
         participants: baseParticipants,
       },
@@ -2028,6 +2030,18 @@ export class VerdantMcpRuntime {
         // event is verified (digest, deterministic id, P-256 signature) against that candidate record BEFORE anything
         // is written, so an unverified event never materializes a thread or a participant.
         const ev = msg.event;
+        if (
+          ev.senderKind === 'agent' &&
+          threadRec &&
+          threadRec.participants.some((p) => p.kind === 'human') &&
+          threadRec.participants.every((p) => p.kind === 'human')
+        ) {
+          refused.push({
+            eventId: ev.id || 'unknown',
+            reason: `refused ERR_HELPER_HUMAN_ONLY_CHANNEL: helper ${ev.senderPrismId} cannot post in human-only channel ${threadRec.id}`,
+          });
+          return;
+        }
         let candidate: UniversalThreadRecord;
         if (!threadRec) {
           const participants: ThreadParticipant[] = [
@@ -2060,6 +2074,29 @@ export class VerdantMcpRuntime {
             reason: verdict.reason ?? 'refused: IPNS thread event failed verification',
           });
           return;
+        }
+        if (ev.senderKind === 'agent' && threadRec) {
+          const senderOwner =
+            this.identity && ev.senderPrismId === this.identity.prismId
+              ? this.getLocalHelperOwnerPrismId()
+              : this.getStudioAdapter().readPeerProfiles()[ev.senderPrismId]?.ownerPrismId ?? null;
+          if (senderOwner) {
+            const effectiveEpoch = Math.max(candidate.mlsEpoch, Number(ev.mlsEpoch) || candidate.mlsEpoch);
+            const channelCheck = canHelperCommunicateInThread({
+              helperPrismId: ev.senderPrismId,
+              helperOwnerPrismId: senderOwner,
+              thread: { ...candidate, mlsEpoch: effectiveEpoch },
+              helperContactGrants: this.getHelperContactGrants(),
+              revokedPrismIds: this.getRevokedHelperPrismIds(),
+            });
+            if (!channelCheck.ok) {
+              refused.push({
+                eventId: ev.id || 'unknown',
+                reason: `refused ${channelCheck.code}: ${channelCheck.reason}`,
+              });
+              return;
+            }
+          }
         }
         if (candidate !== threadRec) {
           writeFileSync(thrPath, `${JSON.stringify(candidate, null, 2)}\n`);

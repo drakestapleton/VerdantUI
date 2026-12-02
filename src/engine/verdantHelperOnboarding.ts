@@ -115,15 +115,28 @@ export interface SignedHelperRevocation {
   readonly signatureHex: string;
 }
 
+export type HelperContactGrantScope = 'contact' | 'thread';
+
 /**
- * Owner-signed authorization permitting a specific foreign human (`recipientPrismId`) to add
- * one of the owner's helpers (`helperPrismId`) as a contact or communicate with it in that
- * human's context. Uses `recipientPrismId` (never `granteePrismId` beside `grantId`) so JCS
- * key sorting stays `ERR_KEY_ORDER`-clean inside `verdant/envelope/2`.
+ * Owner-signed authorization permitting a specific foreign human (`recipientPrismId`) to
+ * interact with one of the owner's helpers (`helperPrismId`):
+ * - `scope: 'contact'` (default when omitted on legacy v1 records): authorizes Address Book
+ *   admission, direct-message creation, and human-context thread participation where the helper
+ *   is an admitted participant.
+ * - `scope: 'thread'`: authorizes ONLY covered exchanges in the bound `threadId` (optionally
+ *   bounded by `notAfterEpoch` against the thread's signed `mlsEpoch`); leaves the helper absent
+ *   from the recipient's Address Book and confers zero direct-message or second-thread permission.
+ *
+ * Uses `recipientPrismId` (never `granteePrismId` beside `grantId`) so JCS key sorting stays
+ * `ERR_KEY_ORDER`-clean inside `verdant/envelope/2`.
  */
 export interface SignedHelperContactGrant {
   readonly schema: typeof HELPER_CONTACT_GRANT_SCHEMA;
   readonly grantId: string;
+  readonly scope?: HelperContactGrantScope;
+  readonly threadId?: string;
+  readonly notAfterEpoch?: number;
+  readonly targetGrantId?: string;
   readonly ownerPrismId: string;
   readonly ownerPublicKeyJwk: JsonWebKey;
   readonly helperPrismId: string;
@@ -620,14 +633,24 @@ export async function verifyHelperRevocation(params: {
 }
 
 /**
- * Owner-signed contact authorization: explicitly permits `recipientPrismId` (another human) to
- * admit `helperPrismId` into their Address Book or human-context thread. Passing `revokedAt`
- * signs a revocation of that cross-human contact grant.
+ * Owner-signed cross-human helper authorization:
+ * - `scope: 'contact'` (default): explicitly permits `recipientPrismId` to admit `helperPrismId`
+ *   into their Address Book and message it directly.
+ * - `scope: 'thread'`: authorizes ONLY covered exchanges inside the exact `threadId` (optionally
+ *   bounded by `notAfterEpoch` against the thread's signed `mlsEpoch`), leaving the helper absent
+ *   from `recipientPrismId`'s Address Book with zero direct-message or second-thread permission.
+ * Passing `revokedAt` signs a revocation (targeted to a single grant when `targetGrantId` or an
+ * explicit `grantId` is provided, or scoped strictly to `(owner, helper, recipient, scope, threadId)`
+ * without affecting sibling valid grants of other scopes or threads).
  */
 export async function createSignedHelperContactGrant(params: {
   readonly ownerIdentity: PrismInstanceIdentity;
   readonly helperPrismId: string;
   readonly recipientPrismId: string;
+  readonly scope?: HelperContactGrantScope;
+  readonly threadId?: string;
+  readonly notAfterEpoch?: number;
+  readonly targetGrantId?: string;
   readonly expiresAt?: string;
   readonly revokedAt?: string;
   readonly revokedPrismIds?: ReadonlySet<string>;
@@ -644,12 +667,44 @@ export async function createSignedHelperContactGrant(params: {
   if (helperPrismId === recipientPrismId) {
     throw new Error('ERR_INVALID_CONTACT_GRANT_PARTICIPANTS: helperPrismId and recipientPrismId must be distinct');
   }
+  const scope: HelperContactGrantScope = params.scope ?? 'contact';
+  if (scope !== 'contact' && scope !== 'thread') {
+    throw new Error(`ERR_INVALID_CONTACT_GRANT_SCOPE: unsupported scope "${String(scope)}"`);
+  }
+  const threadId = params.threadId?.trim();
+  if (scope === 'thread' && !threadId) {
+    throw new Error('ERR_THREAD_GRANT_REQUIRES_THREAD_ID: thread-scoped helper grant requires a non-empty threadId');
+  }
+  if (scope === 'contact' && threadId) {
+    throw new Error('ERR_CONTACT_GRANT_FORBIDS_THREAD_ID: contact-scoped helper grant must not carry threadId');
+  }
+  if (
+    params.notAfterEpoch !== undefined &&
+    (typeof params.notAfterEpoch !== 'number' || !Number.isInteger(params.notAfterEpoch) || params.notAfterEpoch < 1)
+  ) {
+    throw new Error('ERR_INVALID_NOT_AFTER_EPOCH: notAfterEpoch must be a positive integer');
+  }
+  const explicitGrantId = params.grantId?.trim();
+  const targetGrantId =
+    params.targetGrantId?.trim() || (params.revokedAt && explicitGrantId ? explicitGrantId : undefined);
+  if (targetGrantId !== undefined) {
+    if (!params.revokedAt) {
+      throw new Error('ERR_TARGET_GRANT_ID_REQUIRES_REVOCATION: targetGrantId is valid only on a revocation record');
+    }
+    if (!/^hcg-[0-9a-f]{8,32}$/i.test(targetGrantId)) {
+      throw new Error('ERR_INVALID_TARGET_GRANT_ID: targetGrantId must be a valid hcg-* grant identifier');
+    }
+  }
   if (!params.revokedAt && params.revokedPrismIds?.has(helperPrismId)) {
     throw new Error(`ERR_HELPER_REVOKED: cannot grant contact access for revoked helper ${helperPrismId}`);
   }
   const unsigned = {
     schema: HELPER_CONTACT_GRANT_SCHEMA,
-    grantId: params.grantId?.trim() || randomId('hcg'),
+    grantId: explicitGrantId || randomId('hcg'),
+    scope,
+    ...(threadId ? { threadId } : {}),
+    ...(params.notAfterEpoch !== undefined ? { notAfterEpoch: params.notAfterEpoch } : {}),
+    ...(targetGrantId ? { targetGrantId } : {}),
     ownerPrismId: params.ownerIdentity.prismId,
     ownerPublicKeyJwk: params.ownerIdentity.publicKeyJwk,
     helperPrismId,
@@ -665,10 +720,11 @@ export async function createSignedHelperContactGrant(params: {
 
 /**
  * Cryptographically verifies a `verdant/helper-contact-grant/1` record:
- *   - Schema, P-256 ownerPrismId binding, BLAKE3 digest, and ECDSA P-256 signature.
+ *   - Schema, scope/threadId/notAfterEpoch invariants, P-256 ownerPrismId binding, BLAKE3 digest,
+ *     and ECDSA P-256 signature.
  *   - Revocation dominance (`revocation_dominates_helper_contact`): refuses if the helper is revoked.
- *   - Rejects expired or revoked contact grants unless `allowRevokedRecord: true` (used on wire
- *     ingest so an owner-signed contact-grant revocation is cryptographically verified before
+ *   - Rejects expired, epoch-exceeded, or revoked grants unless `allowRevokedRecord: true` (used
+ *     on wire ingest so an owner-signed grant revocation is cryptographically verified before
  *     superseding an active grant).
  */
 export async function verifyHelperContactGrant(params: {
@@ -677,6 +733,9 @@ export async function verifyHelperContactGrant(params: {
   readonly expectedOwnerKey?: { readonly x?: string; readonly y?: string };
   readonly expectedHelperPrismId?: string;
   readonly expectedRecipientPrismId?: string;
+  readonly expectedScope?: HelperContactGrantScope;
+  readonly expectedThreadId?: string;
+  readonly currentEpoch?: number;
   readonly revokedPrismIds: ReadonlySet<string>;
   readonly nowMs?: number;
   readonly allowRevokedRecord?: boolean;
@@ -693,6 +752,30 @@ export async function verifyHelperContactGrant(params: {
     !g.ownerPublicKeyJwk
   ) {
     return { ok: false, reason: 'ERR_INVALID_CONTACT_GRANT_SCHEMA' };
+  }
+  if (g.scope !== undefined && g.scope !== 'contact' && g.scope !== 'thread') {
+    return { ok: false, reason: 'ERR_INVALID_CONTACT_GRANT_SCOPE' };
+  }
+  const effScope: HelperContactGrantScope = g.scope ?? 'contact';
+  if (effScope === 'thread' && (typeof g.threadId !== 'string' || g.threadId.trim().length === 0)) {
+    return { ok: false, reason: 'ERR_THREAD_GRANT_REQUIRES_THREAD_ID' };
+  }
+  if (effScope === 'contact' && g.threadId !== undefined) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_FORBIDS_THREAD_ID' };
+  }
+  if (
+    g.notAfterEpoch !== undefined &&
+    (typeof g.notAfterEpoch !== 'number' || !Number.isInteger(g.notAfterEpoch) || g.notAfterEpoch < 1)
+  ) {
+    return { ok: false, reason: 'ERR_INVALID_NOT_AFTER_EPOCH' };
+  }
+  if (g.targetGrantId !== undefined) {
+    if (!g.revokedAt) {
+      return { ok: false, reason: 'ERR_TARGET_GRANT_ID_REQUIRES_REVOCATION' };
+    }
+    if (typeof g.targetGrantId !== 'string' || !/^hcg-[0-9a-f]{8,32}$/i.test(g.targetGrantId)) {
+      return { ok: false, reason: 'ERR_INVALID_TARGET_GRANT_ID' };
+    }
   }
   if (!prismIdMatchesP256KeySync(g.ownerPrismId, g.ownerPublicKeyJwk)) {
     return { ok: false, reason: 'ERR_CONTACT_GRANT_OWNER_KEY_MISMATCH' };
@@ -713,6 +796,12 @@ export async function verifyHelperContactGrant(params: {
   if (params.expectedRecipientPrismId && g.recipientPrismId !== params.expectedRecipientPrismId) {
     return { ok: false, reason: 'ERR_CONTACT_GRANT_RECIPIENT_MISMATCH' };
   }
+  if (params.expectedScope && effScope !== params.expectedScope) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_SCOPE_MISMATCH' };
+  }
+  if (params.expectedThreadId && g.threadId !== params.expectedThreadId) {
+    return { ok: false, reason: 'ERR_CONTACT_GRANT_THREAD_MISMATCH' };
+  }
   // LexLean theorem: revocation_dominates_helper_contact
   if (!params.allowRevokedRecord && params.revokedPrismIds.has(g.helperPrismId)) {
     return { ok: false, reason: `ERR_HELPER_REVOKED: ${g.helperPrismId} has been revoked` };
@@ -727,9 +816,24 @@ export async function verifyHelperContactGrant(params: {
       return { ok: false, reason: `ERR_CONTACT_GRANT_EXPIRED: grant ${g.grantId} has expired` };
     }
   }
+  if (
+    !params.allowRevokedRecord &&
+    g.notAfterEpoch !== undefined &&
+    params.currentEpoch !== undefined &&
+    params.currentEpoch > g.notAfterEpoch
+  ) {
+    return {
+      ok: false,
+      reason: `ERR_HELPER_GRANT_EPOCH_EXPIRED: grant ${g.grantId} expired at epoch ${params.currentEpoch} > notAfterEpoch ${g.notAfterEpoch}`,
+    };
+  }
   const unsigned = {
     schema: g.schema,
     grantId: g.grantId,
+    ...(g.scope !== undefined ? { scope: g.scope } : {}),
+    ...(g.threadId ? { threadId: g.threadId } : {}),
+    ...(g.notAfterEpoch !== undefined ? { notAfterEpoch: g.notAfterEpoch } : {}),
+    ...(g.targetGrantId ? { targetGrantId: g.targetGrantId } : {}),
     ownerPrismId: g.ownerPrismId,
     ownerPublicKeyJwk: g.ownerPublicKeyJwk,
     helperPrismId: g.helperPrismId,

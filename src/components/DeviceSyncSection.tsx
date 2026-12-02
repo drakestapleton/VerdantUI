@@ -493,18 +493,25 @@ export const DeviceSyncSection: React.FC = () => {
     setStatusMessage(`Allowed ${targetName} to add this helper as a contact.`);
   };
 
-  const handleRevokeHelperContact = async (helperPrismId: string, recipientPrismId: string) => {
+  const handleRevokeHelperContact = async (grant: SignedHelperContactGrant) => {
     const res = await getVerdantStitchSyncClient().revokeHelperContactGrant({
-      helperPrismId,
-      recipientPrismId,
+      helperPrismId: grant.helperPrismId,
+      recipientPrismId: grant.recipientPrismId,
+      scope: grant.scope,
+      threadId: grant.threadId,
+      grantId: grant.grantId,
     });
     if (!res.ok) {
       setStatusMessage(res.error ?? 'Could not revoke helper contact access.');
       return;
     }
     const targetName =
-      humanContacts.find((c) => c.prismId === recipientPrismId)?.name ?? recipientPrismId;
-    setStatusMessage(`Revoked helper contact access for ${targetName}.`);
+      humanContacts.find((c) => c.prismId === grant.recipientPrismId)?.name ?? grant.recipientPrismId;
+    setStatusMessage(
+      grant.scope === 'thread'
+        ? `Revoked thread access for ${targetName}.`
+        : `Revoked helper contact access for ${targetName}.`,
+    );
   };
 
   const handleRevokeAgent = async (prismId: string, ipnsMailbox?: string) => {
@@ -1065,9 +1072,13 @@ export const DeviceSyncSection: React.FC = () => {
                 const activeGrants = helperContactGrants.filter(
                   (g) => g.helperPrismId === helper.helperPrismId && !g.revokedAt,
                 );
-                const grantedRecipientIds = new Set(activeGrants.map((g) => g.recipientPrismId));
+                const grantedContactRecipientIds = new Set(
+                  activeGrants
+                    .filter((g) => (g.scope ?? 'contact') === 'contact')
+                    .map((g) => g.recipientPrismId),
+                );
                 const grantableHumans = humanContacts.filter(
-                  (c) => !grantedRecipientIds.has(c.prismId),
+                  (c) => !grantedContactRecipientIds.has(c.prismId),
                 );
                 const selectedRecipient = grantRecipientByHelper[helper.helperPrismId] ?? '';
                 return (
@@ -1117,15 +1128,13 @@ export const DeviceSyncSection: React.FC = () => {
                                 data-testid={`helper-contact-grant-${helper.helperPrismId}-${grant.recipientPrismId}`}
                                 className="inline-flex items-center gap-1 rounded-full border border-emerald-300/80 bg-white px-2 py-0.5 text-[10px] text-slate-700 dark:border-emerald-800 dark:bg-[#0F141C] dark:text-slate-200"
                               >
-                                <span>{recipientName}</span>
+                                <span>
+                                  {recipientName}
+                                  {grant.scope === 'thread' ? ' (thread only)' : ''}
+                                </span>
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    void handleRevokeHelperContact(
-                                      helper.helperPrismId,
-                                      grant.recipientPrismId,
-                                    )
-                                  }
+                                  onClick={() => void handleRevokeHelperContact(grant)}
                                   className="text-rose-600 hover:text-rose-800 dark:text-rose-400"
                                 >
                                   Remove

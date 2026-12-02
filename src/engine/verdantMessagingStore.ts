@@ -45,6 +45,7 @@ import {
   type StitchThreadEvent,
 } from './verdantStitchSync';
 import {
+  canHelperAccessThreadForHuman,
   canHelperBeContactOfHuman,
   validateHelperSubthread,
   type HelperSubthreadKind,
@@ -1579,18 +1580,21 @@ export class VerdantMessagingStore {
       };
     }
 
-    // Helper-to-human contact isolation: refuse adding an unauthorized foreign helper into a
-    // human-context thread unless explicitly authorized by its owner.
+    // Helper-to-human contact & thread-scope isolation: refuse adding an unauthorized foreign
+    // helper into a human-context thread unless covered by a valid `contact` grant OR a valid
+    // `thread` grant bound to this exact `threadId` (within its `notAfterEpoch` bound).
     if (contact.kind === 'agent' && targetParticipants.some((p) => p.kind === 'human')) {
       const resolvedOwner = this.resolveHelperOwner(contact.prismId, localIds, contact.ownerPrismId);
       const needsIsolationCheck =
         Boolean(resolvedOwner && !localIds.has(resolvedOwner)) ||
         this.isKnownRemoteAgent(contact.prismId);
       if (needsIsolationCheck) {
-        const decision = canHelperBeContactOfHuman({
+        const decision = canHelperAccessThreadForHuman({
           helperPrismId: contact.prismId,
           helperOwnerPrismId: resolvedOwner,
           viewerHumanIds: localIds,
+          threadId,
+          threadEpoch: stitchTarget?.mlsEpoch ?? 1,
           helperContactGrants: this.stitchSnap?.helperContactGrants ?? [],
           revokedPrismIds: revokedIds,
         });

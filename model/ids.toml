@@ -86,6 +86,58 @@ failure = "refused: helper restricted to own human context"
 negative = "VUI-HELPER-CONTEXT-REFUSE-01"
 
 [[id]]
+id = "VUI-HELPER-SCOPE-01"
+level = "build"
+suite = "grants"
+statement = "Thread-scoped grants admit covered exchanges in their bound thread and preserve independent valid grants across expiration or revocation, while parented helper2helper sidecars coordinate without creating human contacts"
+theorems = ["VerdantUI.Grants.revoking_thread_grant_preserves_contact_grant", "VerdantUI.Grants.parented_helper2helper_sidecar_admitted", "VerdantUI.Grants.matching_thread_grant_admits_covered_thread", "VerdantUI.Grants.expired_or_revoked_thread_grant_preserves_contact_channel"]
+
+[[id]]
+id = "VUI-HELPER-SCOPE-CONTACT-REFUSE-01"
+level = "build"
+suite = "grants"
+statement = "A thread-only grant never admits a foreign helper into a human's Address Book or confers direct-message contact authority"
+theorems = ["VerdantUI.Grants.thread_only_grant_never_admits_contact"]
+failure = "refused: helper contact requires owner authorization"
+negative = "VUI-HELPER-SCOPE-CONTACT-REFUSE-01"
+
+[[id]]
+id = "VUI-HELPER-SCOPE-THREAD-REFUSE-01"
+level = "build"
+suite = "grants"
+statement = "A thread-only grant bound to thread T refuses exchanges in any second thread U without a separate valid grant"
+theorems = ["VerdantUI.Grants.thread_grant_refuses_second_thread"]
+failure = "refused: helper restricted to own human context"
+negative = "VUI-HELPER-SCOPE-THREAD-REFUSE-01"
+
+[[id]]
+id = "VUI-HELPER-EPOCH-REFUSE-01"
+level = "build"
+suite = "grants"
+statement = "A thread-scoped helper grant whose notAfterEpoch is exceeded by the thread's signed roster epoch is explicitly refused"
+theorems = ["VerdantUI.Grants.expired_thread_grant_epoch_refused"]
+failure = "refused: helper thread grant epoch expired"
+negative = "VUI-HELPER-EPOCH-REFUSE-01"
+
+[[id]]
+id = "VUI-HELPER-HUMAN-ONLY-REFUSE-01"
+level = "build"
+suite = "grants"
+statement = "Contact permission alone never authorizes a helper to post in a human-only channel where the helper is not an admitted participant"
+theorems = ["VerdantUI.Grants.contact_grant_never_admits_human_only_channel"]
+failure = "refused: helper not admitted to human-only channel"
+negative = "VUI-HELPER-HUMAN-ONLY-REFUSE-01"
+
+[[id]]
+id = "VUI-HELPER-SIDECAR-PARENT-REFUSE-01"
+level = "build"
+suite = "grants"
+statement = "An unparented helpers-only conversation missing parentThreadId is explicitly refused as a helper2helper sidecar subthread"
+theorems = ["VerdantUI.Grants.unparented_helper2helper_sidecar_refused"]
+failure = "refused: helper2helper sidecar requires parent thread"
+negative = "VUI-HELPER-SIDECAR-PARENT-REFUSE-01"
+
+[[id]]
 id = "VUI-COMPARTMENT-01"
 level = "build"
 suite = "compartment"
