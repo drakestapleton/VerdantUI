@@ -21,8 +21,8 @@ import { IPNS_READ_VIA_HOST, ipnsHeadReadUrl, ipnsRecordReadUrl } from '../src/e
 import {
   RELEASE_STEWARD_KEYS,
   MAX_INLINE_ENVELOPE_BYTES,
-  publishV2OnlyParts,
   resolveRelayPayload,
+  type IpnsPartRef,
 } from '../src/engine/verdantIpnsMailbox';
 import { execFileSync } from 'node:child_process';
 import {
@@ -188,6 +188,155 @@ export interface UniversalThreadEvent {
   readonly signatureHex: string;
   readonly publicKeyJwk: JsonWebKey;
 }
+
+/** Maximum IPNS V2 protobuf record size permitted by the IPNS specification (10 KiB). */
+export const MAX_IPNS_HEAD_RECORD_BYTES = 10_240;
+/** Per-part byte budget for V2-only IPNS chunks (~7.83 KiB encoded record, well under 10 KiB). */
+export const IPNS_PART_CHUNK_BYTES = 4800;
+
+export type SendDeliveryStage =
+  | 'held'
+  | 'final-head-rejected'
+  | 'missing-ack'
+  | 'accepted'
+  | 'peer-readback';
+
+export type IpnsPublishOutcome =
+  | {
+      readonly ok: true;
+      readonly stage: 'accepted' | 'peer-readback';
+      readonly ipnsName: string;
+      readonly sequence: number;
+      readonly envelopeId: string;
+      readonly envelopeDigest: string;
+      readonly envelopeBytes: number;
+      readonly recordBytes: number;
+      readonly httpStatus: number;
+      readonly partCount: number;
+      readonly readbackVerified: boolean;
+      readonly readbackNote?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly stage: 'final-head-rejected';
+      readonly code: 'ERR_IPNS_HEAD_REJECTED';
+      readonly ipnsName: string;
+      readonly sequence: number;
+      readonly envelopeId?: string;
+      readonly envelopeDigest?: string;
+      readonly envelopeBytes?: number;
+      readonly recordBytes?: number;
+      readonly httpStatus: number;
+      readonly reason: string;
+    }
+  | {
+      readonly ok: false;
+      readonly stage: 'missing-ack';
+      readonly code: 'ERR_IPNS_NO_ACK';
+      readonly ipnsName?: string;
+      readonly sequence?: number;
+      readonly envelopeId?: string;
+      readonly envelopeDigest?: string;
+      readonly envelopeBytes?: number;
+      readonly recordBytes?: number;
+      readonly httpStatus?: number;
+      readonly reason: string;
+    };
+
+export type SendDeliveryRecord =
+  | { readonly state: 'held'; readonly waitingForKeys: readonly string[] }
+  | {
+      readonly state: 'rejected';
+      readonly stage: 'final-head-rejected';
+      readonly code: 'ERR_IPNS_HEAD_REJECTED';
+      readonly httpStatus: number;
+      readonly ipnsName: string;
+      readonly sequence: number;
+      readonly envelopeId?: string;
+      readonly envelopeDigest?: string;
+      readonly envelopeBytes?: number;
+      readonly recordBytes?: number;
+      readonly eventId?: string;
+      readonly eventDigest?: string;
+      readonly signatureHex?: string;
+      readonly retryable: true;
+      readonly preservedSignature: boolean;
+      readonly reason: string;
+    }
+  | {
+      readonly state: 'unacknowledged';
+      readonly stage: 'missing-ack';
+      readonly code: 'ERR_IPNS_NO_ACK';
+      readonly httpStatus?: number;
+      readonly ipnsName?: string;
+      readonly sequence?: number;
+      readonly envelopeId?: string;
+      readonly envelopeDigest?: string;
+      readonly envelopeBytes?: number;
+      readonly recordBytes?: number;
+      readonly eventId?: string;
+      readonly eventDigest?: string;
+      readonly signatureHex?: string;
+      readonly retryable: true;
+      readonly preservedSignature: boolean;
+      readonly reason: string;
+    }
+  | {
+      readonly state: 'sealed';
+      readonly stage: 'accepted' | 'peer-readback';
+      readonly httpStatus: number;
+      readonly ipnsName: string;
+      readonly sequence: number;
+      readonly envelopeId: string;
+      readonly envelopeDigest: string;
+      readonly envelopeBytes: number;
+      readonly recordBytes: number;
+      readonly partCount: number;
+      readonly readbackVerified: boolean;
+      readonly readbackNote?: string;
+      readonly eventId?: string;
+      readonly eventDigest?: string;
+      readonly signatureHex?: string;
+      readonly retried?: true;
+      readonly preservedSignature?: true;
+    };
+
+export interface HeldSendRecord {
+  readonly threadId: string;
+  readonly inner: Record<string, unknown>;
+  readonly waitingForKeys: readonly string[];
+  readonly at: string;
+  readonly failureStage?: 'final-head-rejected' | 'missing-ack';
+  readonly failureCode?: 'ERR_IPNS_HEAD_REJECTED' | 'ERR_IPNS_NO_ACK';
+  readonly httpStatus?: number;
+  readonly reason?: string;
+  readonly eventId?: string;
+  readonly eventDigest?: string;
+  readonly signatureHex?: string;
+  readonly sealedChat?: SealedChatEnvelopePayload;
+  readonly attempts?: number;
+}
+
+export type PeerReadbackResult =
+  | {
+      readonly ok: true;
+      readonly stage: 'peer-readback';
+      readonly threadId: string;
+      readonly eventId: string;
+      readonly eventDigest: string;
+      readonly signatureHex: string;
+      readonly senderPrismId: string;
+      readonly verified: true;
+      readonly event: UniversalThreadEvent;
+    }
+  | {
+      readonly ok: false;
+      readonly stage: 'missing-ack';
+      readonly code: 'ERR_PEER_READBACK_MISSING';
+      readonly threadId: string;
+      readonly eventId: string;
+      readonly reason: string;
+    };
 
 export interface GitHubIdentityBridge {
   getUser(): Promise<{ readonly login: string; readonly id: number; readonly name?: string }>;
@@ -522,7 +671,7 @@ export const VERDANT_MCP_TOOLS = [
   {
     name: 'verdant_thread_send',
     description:
-      'Append a signed typed event (message, decision, proposal, approval, frame-update) to a Universal Thread and push it over the Stitch relay in real time.',
+      'Append a signed typed event (message, decision, proposal, approval, frame-update) to a Universal Thread and push it over the Stitch relay in real time, reporting honest staged IPNS delivery status (held, final-head-rejected, missing-ack, accepted, peer-readback). Pass retryEventId to re-publish an already-signed rejected/unacknowledged event without re-signing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -530,6 +679,12 @@ export const VERDANT_MCP_TOOLS = [
         kind: { type: 'string', enum: ['message', 'decision', 'proposal', 'approval', 'frame-update'] },
         body: { type: 'string', minLength: 1 },
         data: { type: 'object' },
+        retryEventId: {
+          type: 'string',
+          minLength: 1,
+          description:
+            'Optional eventId of a previously signed but rejected/unacknowledged event to retry while preserving the exact original P-256 signature.',
+        },
       },
       required: ['threadId', 'kind', 'body'],
       additionalProperties: false,
@@ -1431,19 +1586,224 @@ export class VerdantMcpRuntime {
     return record;
   }
 
+  private async publishV2OnlyPartsChecked(
+    bytes: Uint8Array,
+    label: 'prev' | 'relay-payload',
+  ): Promise<
+    | { readonly ok: true; readonly sha256: string; readonly parts: readonly IpnsPartRef[] }
+    | {
+        readonly ok: false;
+        readonly stage: 'final-head-rejected';
+        readonly code: 'ERR_IPNS_HEAD_REJECTED';
+        readonly httpStatus: number;
+        readonly reason: string;
+      }
+    | {
+        readonly ok: false;
+        readonly stage: 'missing-ack';
+        readonly code: 'ERR_IPNS_NO_ACK';
+        readonly httpStatus?: number;
+        readonly reason: string;
+      }
+  > {
+    const parts: IpnsPartRef[] = [];
+    let partIdx = 0;
+    for (let off = 0; off < bytes.byteLength; off += IPNS_PART_CHUNK_BYTES) {
+      const slice = bytes.subarray(off, Math.min(bytes.byteLength, off + IPNS_PART_CHUNK_BYTES));
+      const kp = await createEd25519IpnsKeypair();
+      const rec = await createSignedIpnsV2Record({
+        privateKeyJwk: kp.privateKeyJwk,
+        value: `/ipfs/${encodeIdentityCidV1(slice)}`,
+        sequence: 1,
+        ttlMs: 300_000,
+        validityMs: 48 * 3600_000,
+        v2Only: true,
+      });
+      let putRes: Response;
+      try {
+        putRes = await this.fetchImpl(
+          `${this.delegatedRoutingUrl}/routing/v1/ipns/${encodeURIComponent(kp.ipnsName)}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/vnd.ipfs.ipns-record' },
+            body: new Uint8Array(rec),
+          },
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          stage: 'missing-ack',
+          code: 'ERR_IPNS_NO_ACK',
+          reason: `refused ERR_IPNS_NO_ACK: ${label} part ${partIdx} PUT unacknowledged (${detail})`,
+        };
+      }
+      if (!putRes || typeof putRes.status !== 'number' || putRes.status === 0) {
+        return {
+          ok: false,
+          stage: 'missing-ack',
+          code: 'ERR_IPNS_NO_ACK',
+          reason: `refused ERR_IPNS_NO_ACK: ${label} part ${partIdx} PUT returned no HTTP acknowledgment`,
+        };
+      }
+      if (!putRes.ok) {
+        return {
+          ok: false,
+          stage: 'final-head-rejected',
+          code: 'ERR_IPNS_HEAD_REJECTED',
+          httpStatus: putRes.status,
+          reason: `refused ERR_IPNS_HEAD_REJECTED: ${label} part ${partIdx} PUT refused (HTTP ${putRes.status}, ${slice.byteLength} B raw, ${rec.byteLength} B record)`,
+        };
+      }
+      parts.push({
+        ipns: kp.ipnsName,
+        bytes: slice.byteLength,
+        sha256: await sha256Hex(slice),
+      });
+      partIdx += 1;
+    }
+    return { ok: true, sha256: await sha256Hex(bytes), parts };
+  }
+
+  private async verifyMailboxHeadReadback(params: {
+    readonly ipnsName: string;
+    readonly expectedSequence: number;
+    readonly expectedEnvelopeId: string;
+    readonly expectedEnvelopeDigest: string;
+    readonly expectRelayPayloadRef: boolean;
+  }): Promise<{ readonly verified: true } | { readonly verified: false; readonly reason: string }> {
+    const hostPartFetch: typeof fetch = (input, init) =>
+      this.fetchImpl(input, {
+        ...init,
+        headers: { ...(init?.headers as Record<string, string> | undefined), Origin: VERDANT_UI_ORIGIN },
+      });
+    try {
+      const url = ipnsHeadReadUrl(this.delegatedRoutingUrl, params.ipnsName, IPNS_READ_VIA_HOST);
+      const res = await this.fetchImpl(url, {
+        headers: { Accept: 'application/vnd.ipfs.ipns-record', Origin: VERDANT_UI_ORIGIN },
+        cache: 'no-store',
+      });
+      if (!res || !res.ok) {
+        return { verified: false, reason: `gateway GET returned HTTP ${res?.status ?? 0}` };
+      }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const dec = await verifyAndDecodeIpnsV2Record(params.ipnsName, bytes);
+      if (!dec.ok || !dec.embeddedBytes) {
+        return { verified: false, reason: dec.reason ?? 'invalid IPNS V2 record on readback' };
+      }
+      const liveSeq = Number(dec.sequence ?? 0);
+      if (liveSeq < params.expectedSequence) {
+        return {
+          verified: false,
+          reason: `gateway GET returned stale sequence ${liveSeq} (expected >= ${params.expectedSequence})`,
+        };
+      }
+      const parsed = JSON.parse(new TextDecoder().decode(dec.embeddedBytes)) as unknown;
+      const verdict = await verifyEnvelopeV2(parsed, { seenNonces: new Set() });
+      if (!verdict.ok) {
+        return { verified: false, reason: `envelope readback refused: ${verdict.reason}` };
+      }
+      const env = verdict.envelope;
+      const matchesHead = env.id === params.expectedEnvelopeId && env.digest === params.expectedEnvelopeDigest;
+      if (!matchesHead) {
+        return {
+          verified: false,
+          reason: `gateway GET envelope ${env.id} does not match published ${params.expectedEnvelopeId}`,
+        };
+      }
+      if (params.expectRelayPayloadRef) {
+        const resolved = await resolveRelayPayload(env, this.delegatedRoutingUrl, hostPartFetch, IPNS_READ_VIA_HOST);
+        if (resolved === undefined) {
+          return { verified: false, reason: 'relayPayloadRef parts not readable on gateway GET' };
+        }
+      }
+      return { verified: true };
+    } catch (err) {
+      return { verified: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private recordIpnsPublishFailure(params: {
+    readonly stage: 'final-head-rejected' | 'missing-ack';
+    readonly code: 'ERR_IPNS_HEAD_REJECTED' | 'ERR_IPNS_NO_ACK';
+    readonly reason: string;
+    readonly ipnsName?: string;
+    readonly sequence?: number;
+    readonly envelopeId?: string;
+    readonly envelopeDigest?: string;
+    readonly envelopeBytes?: number;
+    readonly recordBytes?: number;
+    readonly httpStatus?: number;
+  }): Extract<IpnsPublishOutcome, { readonly ok: false }> {
+    this.emitLogAlert('warning', 'verdant.mailbox', {
+      code: params.code,
+      stage: params.stage,
+      ...(params.ipnsName ? { uri: `verdant://mailbox/${params.ipnsName}` } : {}),
+      ...(params.sequence !== undefined ? { sequence: params.sequence } : {}),
+      ...(params.envelopeId ? { envelopeId: params.envelopeId } : {}),
+      ...(params.envelopeDigest ? { envelopeDigest: params.envelopeDigest } : {}),
+      ...(params.envelopeBytes !== undefined ? { envelopeBytes: params.envelopeBytes } : {}),
+      ...(params.recordBytes !== undefined ? { recordBytes: params.recordBytes } : {}),
+      ...(params.httpStatus !== undefined ? { httpStatus: params.httpStatus } : {}),
+      reason: params.reason,
+    });
+    if (params.stage === 'final-head-rejected' && params.ipnsName && params.sequence !== undefined) {
+      return {
+        ok: false,
+        stage: 'final-head-rejected',
+        code: 'ERR_IPNS_HEAD_REJECTED',
+        ipnsName: params.ipnsName,
+        sequence: params.sequence,
+        httpStatus: params.httpStatus ?? 400,
+        ...(params.envelopeId ? { envelopeId: params.envelopeId } : {}),
+        ...(params.envelopeDigest ? { envelopeDigest: params.envelopeDigest } : {}),
+        ...(params.envelopeBytes !== undefined ? { envelopeBytes: params.envelopeBytes } : {}),
+        ...(params.recordBytes !== undefined ? { recordBytes: params.recordBytes } : {}),
+        reason: params.reason,
+      };
+    }
+    return {
+      ok: false,
+      stage: 'missing-ack',
+      code: 'ERR_IPNS_NO_ACK',
+      ...(params.ipnsName ? { ipnsName: params.ipnsName } : {}),
+      ...(params.sequence !== undefined ? { sequence: params.sequence } : {}),
+      ...(params.envelopeId ? { envelopeId: params.envelopeId } : {}),
+      ...(params.envelopeDigest ? { envelopeDigest: params.envelopeDigest } : {}),
+      ...(params.envelopeBytes !== undefined ? { envelopeBytes: params.envelopeBytes } : {}),
+      ...(params.recordBytes !== undefined ? { recordBytes: params.recordBytes } : {}),
+      ...(params.httpStatus !== undefined ? { httpStatus: params.httpStatus } : {}),
+      reason: params.reason,
+    };
+  }
+
   private async publishRelayPayloadToPublicIpns(
     id: PrismInstanceIdentity,
     destinationKeyId: string,
     relayPayload: Readonly<Record<string, unknown>>,
-    opts?: { readonly unlinkPrev?: boolean; readonly payloadKind?: 'thread-event' | 'mls-ciphertext' | 'catalog-pin' },
-  ): Promise<void> {
+    opts?: {
+      readonly unlinkPrev?: boolean;
+      readonly payloadKind?: 'thread-event' | 'mls-ciphertext' | 'catalog-pin';
+      readonly skipReadback?: boolean;
+    },
+  ): Promise<IpnsPublishOutcome> {
     const keyPath = join(this.dataDir, 'ipns-mailbox-key.json');
-    if (!existsSync(keyPath)) return;
+    if (!existsSync(keyPath)) {
+      return {
+        ok: false,
+        stage: 'missing-ack',
+        code: 'ERR_IPNS_NO_ACK',
+        reason: 'refused ERR_IPNS_NO_ACK: no IPNS mailbox key configured',
+      };
+    }
+    let ipnsName: string | undefined;
+    let nextSeq: number | undefined;
     try {
       const mbKey = JSON.parse(readFileSync(keyPath, 'utf8')) as {
         readonly ipnsName: string;
         readonly privateKeyJwk: JsonWebKey;
       };
+      ipnsName = mbKey.ipnsName;
       const headPath = join(this.dataDir, 'ipns-mailbox-head.json');
       let prevState: {
         readonly sequence: number;
@@ -1475,32 +1835,29 @@ export class VerdantMcpRuntime {
       } catch {
         // No readable live head (new mailbox or offline): keep the local head.
       }
+      nextSeq = (prevState?.sequence ?? 0) + 1;
       let prevField: Record<string, unknown> | undefined;
       if (!opts?.unlinkPrev && prevState?.envelopeJson && prevState.sequence > 0) {
         const prevRaw = te.encode(prevState.envelopeJson);
-        const kpPrev = await createEd25519IpnsKeypair();
-        const prevRec = await createSignedIpnsV2Record({
-          privateKeyJwk: kpPrev.privateKeyJwk,
-          value: `/ipfs/${encodeIdentityCidV1(prevRaw)}`,
-          sequence: 1,
-          ttlMs: 60_000,
-          v2Only: true,
-        });
-        await this.fetchImpl(`${this.delegatedRoutingUrl}/routing/v1/ipns/${encodeURIComponent(kpPrev.ipnsName)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/vnd.ipfs.ipns-record' },
-          body: new Uint8Array(prevRec),
-        });
-        const prevSha = await sha256Hex(prevRaw);
+        const archivedPrev = await this.publishV2OnlyPartsChecked(prevRaw, 'prev');
+        if (!archivedPrev.ok) {
+          return this.recordIpnsPublishFailure({
+            stage: archivedPrev.stage,
+            code: archivedPrev.code,
+            ipnsName: mbKey.ipnsName,
+            sequence: nextSeq,
+            ...(archivedPrev.httpStatus !== undefined ? { httpStatus: archivedPrev.httpStatus } : {}),
+            reason: archivedPrev.reason,
+          });
+        }
         prevField = {
           seq: prevState.sequence,
           id: prevState.envelopeId,
           digest: prevState.digest,
-          sha256: prevSha,
-          parts: [{ ipns: kpPrev.ipnsName, bytes: prevRaw.byteLength, sha256: prevSha }],
+          sha256: archivedPrev.sha256,
+          parts: archivedPrev.parts,
         };
       }
-      const nextSeq = (prevState?.sequence ?? 0) + 1;
       // SECURITY: Never write private syncTopic into a public IPNS record — always use threadId or mailbox key id!
       const signEnv = (body: Record<string, unknown>) =>
         createSignedEnvelopeV2(id, {
@@ -1515,67 +1872,274 @@ export class VerdantMcpRuntime {
         });
       let env = await signEnv({ relayPayload });
       let envJson = JSON.stringify(env);
-      if (te.encode(envJson).byteLength > MAX_INLINE_ENVELOPE_BYTES) {
-        // Too large for a head record: address the payload by sha256 in immutable parts.
+      let envBytes = te.encode(envJson);
+      let partCount = 0;
+      let usedRelayPayloadRef = false;
+      const estimatedRecordBytes = (rawBytes: number) => Math.ceil((rawBytes + 5) * 8 / 5) + 180;
+      if (
+        envBytes.byteLength > MAX_INLINE_ENVELOPE_BYTES ||
+        estimatedRecordBytes(envBytes.byteLength) > MAX_IPNS_HEAD_RECORD_BYTES
+      ) {
+        // Too large for a head record (including `prev` budget): address the payload by sha256 in immutable parts.
         const payloadBytes = te.encode(JSON.stringify(relayPayload));
-        const stored = await publishV2OnlyParts(this.delegatedRoutingUrl, payloadBytes, this.fetchImpl);
+        const stored = await this.publishV2OnlyPartsChecked(payloadBytes, 'relay-payload');
+        if (!stored.ok) {
+          return this.recordIpnsPublishFailure({
+            stage: stored.stage,
+            code: stored.code,
+            ipnsName: mbKey.ipnsName,
+            sequence: nextSeq,
+            ...(stored.httpStatus !== undefined ? { httpStatus: stored.httpStatus } : {}),
+            reason: stored.reason,
+          });
+        }
+        partCount = stored.parts.length;
+        usedRelayPayloadRef = true;
         env = await signEnv({
           relayPayloadRef: { sha256: stored.sha256, bytes: payloadBytes.byteLength, parts: stored.parts },
         });
         envJson = JSON.stringify(env);
+        envBytes = te.encode(envJson);
+      }
+      if (envBytes.byteLength > 8192) {
+        const estRec = estimatedRecordBytes(envBytes.byteLength);
+        return this.recordIpnsPublishFailure({
+          stage: 'final-head-rejected',
+          code: 'ERR_IPNS_HEAD_REJECTED',
+          ipnsName: mbKey.ipnsName,
+          sequence: nextSeq,
+          envelopeId: env.id,
+          envelopeDigest: env.digest,
+          envelopeBytes: envBytes.byteLength,
+          recordBytes: estRec,
+          httpStatus: 413,
+          reason: `refused ERR_IPNS_HEAD_REJECTED: head envelope (${envBytes.byteLength} B, est ${estRec} B record) exceeds 8192 B identity-CID limit`,
+        });
       }
       const rec = await createSignedIpnsV2Record({
         privateKeyJwk: mbKey.privateKeyJwk,
-        value: `/ipfs/${encodeIdentityCidV1(te.encode(envJson))}`,
+        value: `/ipfs/${encodeIdentityCidV1(envBytes)}`,
         sequence: nextSeq,
         ttlMs: 60_000,
         v2Only: true,
       });
-      const putRes = await this.fetchImpl(
-        `${this.delegatedRoutingUrl}/routing/v1/ipns/${encodeURIComponent(mbKey.ipnsName)}`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/vnd.ipfs.ipns-record' },
-          body: new Uint8Array(rec),
-        },
-      );
-      if (!putRes.ok) {
-        this.emitLogAlert('warning', 'verdant.mailbox', {
-          uri: `verdant://mailbox/${mbKey.ipnsName}`,
-          reason: `head publish refused (HTTP ${putRes.status}, ${te.encode(envJson).byteLength} B envelope)`,
+      let putRes: Response;
+      try {
+        putRes = await this.fetchImpl(
+          `${this.delegatedRoutingUrl}/routing/v1/ipns/${encodeURIComponent(mbKey.ipnsName)}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/vnd.ipfs.ipns-record' },
+            body: new Uint8Array(rec),
+          },
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return this.recordIpnsPublishFailure({
+          stage: 'missing-ack',
+          code: 'ERR_IPNS_NO_ACK',
+          ipnsName: mbKey.ipnsName,
+          sequence: nextSeq,
+          envelopeId: env.id,
+          envelopeDigest: env.digest,
+          envelopeBytes: envBytes.byteLength,
+          recordBytes: rec.byteLength,
+          reason: `refused ERR_IPNS_NO_ACK: head publish unacknowledged (${detail})`,
         });
       }
-      if (putRes.ok) {
-        writeFileSync(
-          headPath,
-          `${JSON.stringify(
-            {
-              ipnsName: mbKey.ipnsName,
-              sequence: nextSeq,
-              envelopeId: env.id,
-              digest: env.digest,
-              envelopeJson: envJson,
-            },
-            null,
-            2,
-          )}\n`,
-        );
+      if (!putRes || typeof putRes.status !== 'number' || putRes.status === 0) {
+        return this.recordIpnsPublishFailure({
+          stage: 'missing-ack',
+          code: 'ERR_IPNS_NO_ACK',
+          ipnsName: mbKey.ipnsName,
+          sequence: nextSeq,
+          envelopeId: env.id,
+          envelopeDigest: env.digest,
+          envelopeBytes: envBytes.byteLength,
+          recordBytes: rec.byteLength,
+          reason: `refused ERR_IPNS_NO_ACK: head publish returned no HTTP acknowledgment (${envBytes.byteLength} B envelope, ${rec.byteLength} B record)`,
+        });
       }
-    } catch {
-      // Offline tolerance
+      if (!putRes.ok) {
+        return this.recordIpnsPublishFailure({
+          stage: 'final-head-rejected',
+          code: 'ERR_IPNS_HEAD_REJECTED',
+          ipnsName: mbKey.ipnsName,
+          sequence: nextSeq,
+          envelopeId: env.id,
+          envelopeDigest: env.digest,
+          envelopeBytes: envBytes.byteLength,
+          recordBytes: rec.byteLength,
+          httpStatus: putRes.status,
+          reason: `refused ERR_IPNS_HEAD_REJECTED: head publish refused (HTTP ${putRes.status}, ${envBytes.byteLength} B envelope, ${rec.byteLength} B record)`,
+        });
+      }
+      writeFileSync(
+        headPath,
+        `${JSON.stringify(
+          {
+            ipnsName: mbKey.ipnsName,
+            sequence: nextSeq,
+            envelopeId: env.id,
+            digest: env.digest,
+            envelopeJson: envJson,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      let readbackVerified = false;
+      let readbackNote: string | undefined;
+      if (!opts?.skipReadback) {
+        const rb = await this.verifyMailboxHeadReadback({
+          ipnsName: mbKey.ipnsName,
+          expectedSequence: nextSeq,
+          expectedEnvelopeId: env.id,
+          expectedEnvelopeDigest: env.digest,
+          expectRelayPayloadRef: usedRelayPayloadRef,
+        });
+        readbackVerified = rb.verified;
+        if (!rb.verified) readbackNote = rb.reason;
+      }
+      return {
+        ok: true,
+        stage: readbackVerified ? 'peer-readback' : 'accepted',
+        ipnsName: mbKey.ipnsName,
+        sequence: nextSeq,
+        envelopeId: env.id,
+        envelopeDigest: env.digest,
+        envelopeBytes: envBytes.byteLength,
+        recordBytes: rec.byteLength,
+        httpStatus: putRes.status,
+        partCount,
+        readbackVerified,
+        ...(readbackNote ? { readbackNote } : {}),
+      };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return this.recordIpnsPublishFailure({
+        stage: 'missing-ack',
+        code: 'ERR_IPNS_NO_ACK',
+        ...(ipnsName ? { ipnsName } : {}),
+        ...(nextSeq !== undefined ? { sequence: nextSeq } : {}),
+        reason: `refused ERR_IPNS_NO_ACK: head publish failed (${detail})`,
+      });
     }
+  }
+
+  private extractInnerEventMeta(inner: Readonly<Record<string, unknown>>): {
+    readonly eventId: string;
+    readonly eventDigest: string;
+    readonly signatureHex: string;
+  } | null {
+    if (inner.type !== 'verdant/thread-event/1' || !inner.event || typeof inner.event !== 'object') {
+      return null;
+    }
+    const ev = inner.event as Partial<UniversalThreadEvent>;
+    if (typeof ev.id === 'string' && typeof ev.digest === 'string' && typeof ev.signatureHex === 'string') {
+      return { eventId: ev.id, eventDigest: ev.digest, signatureHex: ev.signatureHex };
+    }
+    return null;
+  }
+
+  private readHeldSends(): HeldSendRecord[] {
+    const path = join(this.dataDir, HELD_SENDS_FILE);
+    if (!existsSync(path)) return [];
+    const out: HeldSendRecord[] = [];
+    for (const line of readFileSync(path, 'utf8').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        out.push(JSON.parse(trimmed) as HeldSendRecord);
+      } catch {
+        // Skip corrupt lines
+      }
+    }
+    return out;
+  }
+
+  private writeHeldSends(entries: readonly HeldSendRecord[]): void {
+    const path = join(this.dataDir, HELD_SENDS_FILE);
+    if (entries.length === 0) {
+      writeFileSync(path, '');
+      return;
+    }
+    writeFileSync(path, `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`);
+  }
+
+  private upsertHeldSend(entry: HeldSendRecord): void {
+    const entries = this.readHeldSends();
+    const matchIdx = entries.findIndex((existing) => {
+      if (entry.eventId && existing.eventId) return existing.eventId === entry.eventId;
+      if (entry.eventId) {
+        const existingMeta = this.extractInnerEventMeta(existing.inner);
+        return existingMeta?.eventId === entry.eventId;
+      }
+      return (
+        !existing.eventId &&
+        existing.threadId === entry.threadId &&
+        existing.inner?.type === entry.inner?.type &&
+        JSON.stringify(existing.inner) === JSON.stringify(entry.inner)
+      );
+    });
+    if (matchIdx >= 0) {
+      const prevAttempts = entries[matchIdx]!.attempts ?? 1;
+      entries[matchIdx] = {
+        ...entry,
+        attempts: Math.max(entry.attempts ?? 1, prevAttempts + 1),
+      };
+    } else {
+      entries.push({ ...entry, attempts: entry.attempts ?? 1 });
+    }
+    this.writeHeldSends(entries);
+  }
+
+  private removeHeldSendByEventId(eventId: string): HeldSendRecord | null {
+    const entries = this.readHeldSends();
+    let removed: HeldSendRecord | null = null;
+    const kept: HeldSendRecord[] = [];
+    for (const entry of entries) {
+      const entryEventId = entry.eventId ?? this.extractInnerEventMeta(entry.inner)?.eventId;
+      if (!removed && entryEventId === eventId) {
+        removed = entry;
+      } else {
+        kept.push(entry);
+      }
+    }
+    if (removed) this.writeHeldSends(kept);
+    return removed;
+  }
+
+  listPendingSends(): readonly HeldSendRecord[] {
+    return this.readHeldSends();
+  }
+
+  getLastDelivery(): SendDeliveryRecord | null {
+    return this.lastDelivery;
+  }
+
+  getDeliveryStatus(eventId: string): SendDeliveryRecord | null {
+    return this.deliveryByEventId.get(eventId) ?? null;
   }
 
   /**
    * Thread traffic leaves this node only sealed to every participant. When a participant's key is
    * not held, the payload is kept here as a draft instead of being published in the clear, and is
-   * sent once their signed profile arrives.
+   * sent once their signed profile arrives. When the final IPNS head PUT is rejected or
+   * unacknowledged, the exact already-signed payload is preserved for retry and the delivery record
+   * reports the exact failed stage rather than claiming `sealed`.
    */
   private async publishThreadPayloadSealed(
     id: PrismInstanceIdentity,
     threadId: string,
     inner: Readonly<Record<string, unknown>>,
-  ): Promise<{ readonly state: 'sealed' } | { readonly state: 'held'; readonly waitingForKeys: readonly string[] }> {
+    opts?: {
+      readonly retried?: boolean;
+      readonly existingSealedChat?: SealedChatEnvelopePayload;
+      readonly priorAttempts?: number;
+    },
+  ): Promise<SendDeliveryRecord> {
+    const eventMeta = this.extractInnerEventMeta(inner);
     const thread = this.readThread(threadId);
     const participants = thread ? thread.participants.map((p) => p.prismId) : [];
     const missing = thread
@@ -1583,56 +2147,321 @@ export class VerdantMcpRuntime {
       : ['(thread record not held)'];
     const sealed = missing.length
       ? null
-      : await this.getStudioAdapter().sealChatForParticipants({ threadId, participantPrismIds: participants, innerPayload: inner });
+      : opts?.existingSealedChat ??
+        (await this.getStudioAdapter().sealChatForParticipants({
+          threadId,
+          participantPrismIds: participants,
+          innerPayload: inner,
+        }));
     if (!sealed) {
       const waitingForKeys = missing.length ? missing : participants.filter((p) => p !== id.prismId);
-      appendFileSync(
-        join(this.dataDir, HELD_SENDS_FILE),
-        `${JSON.stringify({ threadId, inner, waitingForKeys, at: new Date().toISOString() })}\n`,
-      );
-      return { state: 'held', waitingForKeys };
+      this.upsertHeldSend({
+        threadId,
+        inner: inner as Record<string, unknown>,
+        waitingForKeys,
+        at: new Date().toISOString(),
+        ...(eventMeta ?? {}),
+        attempts: (opts?.priorAttempts ?? 0) + 1,
+      });
+      const heldDelivery: SendDeliveryRecord = { state: 'held', waitingForKeys };
+      if (eventMeta) this.deliveryByEventId.set(eventMeta.eventId, heldDelivery);
+      return heldDelivery;
     }
-    await this.publishRelayPayloadToPublicIpns(
+    const pub = await this.publishRelayPayloadToPublicIpns(
       id,
       threadId,
       { type: ENCRYPTED_CHAT_SCHEMA, sealedChat: sealed },
       { payloadKind: 'mls-ciphertext' },
     );
-    return { state: 'sealed' };
+    if (!pub.ok) {
+      this.upsertHeldSend({
+        threadId,
+        inner: inner as Record<string, unknown>,
+        waitingForKeys: [],
+        at: new Date().toISOString(),
+        failureStage: pub.stage,
+        failureCode: pub.code,
+        ...(pub.httpStatus !== undefined ? { httpStatus: pub.httpStatus } : {}),
+        reason: pub.reason,
+        ...(eventMeta ?? {}),
+        sealedChat: sealed,
+        attempts: (opts?.priorAttempts ?? 0) + 1,
+      });
+      const failedDelivery: SendDeliveryRecord =
+        pub.stage === 'final-head-rejected'
+          ? {
+              state: 'rejected',
+              stage: 'final-head-rejected',
+              code: 'ERR_IPNS_HEAD_REJECTED',
+              httpStatus: pub.httpStatus,
+              ipnsName: pub.ipnsName,
+              sequence: pub.sequence,
+              ...(pub.envelopeId ? { envelopeId: pub.envelopeId } : {}),
+              ...(pub.envelopeDigest ? { envelopeDigest: pub.envelopeDigest } : {}),
+              ...(pub.envelopeBytes !== undefined ? { envelopeBytes: pub.envelopeBytes } : {}),
+              ...(pub.recordBytes !== undefined ? { recordBytes: pub.recordBytes } : {}),
+              ...(eventMeta ?? {}),
+              retryable: true,
+              preservedSignature: Boolean(eventMeta),
+              reason: pub.reason,
+            }
+          : {
+              state: 'unacknowledged',
+              stage: 'missing-ack',
+              code: 'ERR_IPNS_NO_ACK',
+              ...(pub.httpStatus !== undefined ? { httpStatus: pub.httpStatus } : {}),
+              ...(pub.ipnsName ? { ipnsName: pub.ipnsName } : {}),
+              ...(pub.sequence !== undefined ? { sequence: pub.sequence } : {}),
+              ...(pub.envelopeId ? { envelopeId: pub.envelopeId } : {}),
+              ...(pub.envelopeDigest ? { envelopeDigest: pub.envelopeDigest } : {}),
+              ...(pub.envelopeBytes !== undefined ? { envelopeBytes: pub.envelopeBytes } : {}),
+              ...(pub.recordBytes !== undefined ? { recordBytes: pub.recordBytes } : {}),
+              ...(eventMeta ?? {}),
+              retryable: true,
+              preservedSignature: Boolean(eventMeta),
+              reason: pub.reason,
+            };
+      if (eventMeta) this.deliveryByEventId.set(eventMeta.eventId, failedDelivery);
+      return failedDelivery;
+    }
+    const acceptedDelivery: SendDeliveryRecord = {
+      state: 'sealed',
+      stage: pub.stage,
+      httpStatus: pub.httpStatus,
+      ipnsName: pub.ipnsName,
+      sequence: pub.sequence,
+      envelopeId: pub.envelopeId,
+      envelopeDigest: pub.envelopeDigest,
+      envelopeBytes: pub.envelopeBytes,
+      recordBytes: pub.recordBytes,
+      partCount: pub.partCount,
+      readbackVerified: pub.readbackVerified,
+      ...(pub.readbackNote ? { readbackNote: pub.readbackNote } : {}),
+      ...(eventMeta ?? {}),
+      ...(opts?.retried ? { retried: true, ...(eventMeta ? { preservedSignature: true } : {}) } : {}),
+    };
+    if (eventMeta) this.deliveryByEventId.set(eventMeta.eventId, acceptedDelivery);
+    return acceptedDelivery;
+  }
+
+  /** Sends every held/failed draft preserving original signed events; returns per-entry staged outcomes. */
+  async retryHeldSendsDetailed(): Promise<{
+    readonly sent: number;
+    readonly held: number;
+    readonly results: readonly {
+      readonly threadId: string;
+      readonly eventId?: string;
+      readonly eventDigest?: string;
+      readonly signatureHex?: string;
+      readonly delivery: SendDeliveryRecord;
+    }[];
+  }> {
+    const entries = this.readHeldSends();
+    if (entries.length === 0) return { sent: 0, held: 0, results: [] };
+    const id = await this.ensureInitialized();
+    this.writeHeldSends([]);
+    let sent = 0;
+    const results: Array<{
+      readonly threadId: string;
+      readonly eventId?: string;
+      readonly eventDigest?: string;
+      readonly signatureHex?: string;
+      readonly delivery: SendDeliveryRecord;
+    }> = [];
+    for (const held of entries) {
+      const delivery = await this.publishThreadPayloadSealed(id, held.threadId, held.inner, {
+        retried: true,
+        existingSealedChat: held.sealedChat,
+        priorAttempts: held.attempts,
+      });
+      this.lastDelivery = delivery;
+      const meta = this.extractInnerEventMeta(held.inner);
+      if (delivery.state === 'sealed') sent += 1;
+      results.push({
+        threadId: held.threadId,
+        ...(meta ?? {}),
+        delivery,
+      });
+    }
+    return { sent, held: entries.length - sent, results };
   }
 
   /** Sends every held draft whose recipients' keys are now held; the rest stay held. */
   async retryHeldSends(): Promise<{ readonly sent: number; readonly held: number }> {
-    const path = join(this.dataDir, HELD_SENDS_FILE);
-    if (!existsSync(path)) return { sent: 0, held: 0 };
-    const id = await this.ensureInitialized();
-    const lines = readFileSync(path, 'utf8').split('\n').filter((l) => l.trim());
-    writeFileSync(path, '');
-    let sent = 0;
-    for (const line of lines) {
-      let held: { threadId: string; inner: Record<string, unknown> };
-      try {
-        held = JSON.parse(line) as typeof held;
-      } catch {
-        continue;
-      }
-      const res = await this.publishThreadPayloadSealed(id, held.threadId, held.inner);
-      if (res.state === 'sealed') sent += 1;
-    }
-    return { sent, held: lines.length - sent };
+    const detailed = await this.retryHeldSendsDetailed();
+    return { sent: detailed.sent, held: detailed.held };
   }
 
-  private lastDelivery: { readonly state: 'sealed' } | { readonly state: 'held'; readonly waitingForKeys: readonly string[] } | null =
-    null;
+  /** Retries one specific rejected/unacknowledged/held event while preserving its exact P-256 signature. */
+  async retrySendEvent(eventId: string): Promise<{
+    readonly event: UniversalThreadEvent;
+    readonly delivery: SendDeliveryRecord;
+  }> {
+    const id = await this.ensureInitialized();
+    const held = this.removeHeldSendByEventId(eventId);
+    let existingEvent: UniversalThreadEvent | null =
+      held?.inner?.type === 'verdant/thread-event/1' && held.inner.event && typeof held.inner.event === 'object'
+        ? (held.inner.event as UniversalThreadEvent)
+        : null;
+    if (!existingEvent) {
+      for (const thread of this.readThreads()) {
+        const match = this.readThreadEvents(thread.id).find(
+          (e) => e.id === eventId && e.senderPrismId === id.prismId,
+        );
+        if (match) {
+          existingEvent = match;
+          break;
+        }
+      }
+    }
+    if (!existingEvent) {
+      throw new Error(`refused ERR_UNKNOWN_EVENT: signed event "${eventId}" not found for retry`);
+    }
+    const delivery = await this.publishThreadPayloadSealed(
+      id,
+      existingEvent.threadId,
+      { type: 'verdant/thread-event/1', event: existingEvent },
+      {
+        retried: true,
+        existingSealedChat: held?.sealedChat,
+        priorAttempts: held?.attempts,
+      },
+    );
+    this.lastDelivery = delivery;
+    return { event: existingEvent, delivery };
+  }
+
+  /**
+   * Re-checks gateway GET readback for an already-accepted published event and promotes its
+   * tracked delivery stage from `accepted` to `peer-readback` once confirmed readable.
+   */
+  async verifyPublishedReadback(eventId: string): Promise<SendDeliveryRecord | null> {
+    const current = this.deliveryByEventId.get(eventId) ?? null;
+    if (!current || current.state !== 'sealed') return current;
+    if (current.readbackVerified && current.stage === 'peer-readback') return current;
+    const rb = await this.verifyMailboxHeadReadback({
+      ipnsName: current.ipnsName,
+      expectedSequence: current.sequence,
+      expectedEnvelopeId: current.envelopeId,
+      expectedEnvelopeDigest: current.envelopeDigest,
+      expectRelayPayloadRef: current.partCount > 0,
+    });
+    if (!rb.verified) {
+      const stillAccepted: SendDeliveryRecord = {
+        ...current,
+        stage: 'accepted',
+        readbackVerified: false,
+        readbackNote: rb.reason,
+      };
+      this.deliveryByEventId.set(eventId, stillAccepted);
+      return stillAccepted;
+    }
+    const confirmed: SendDeliveryRecord = {
+      state: 'sealed',
+      stage: 'peer-readback',
+      httpStatus: current.httpStatus,
+      ipnsName: current.ipnsName,
+      sequence: current.sequence,
+      envelopeId: current.envelopeId,
+      envelopeDigest: current.envelopeDigest,
+      envelopeBytes: current.envelopeBytes,
+      recordBytes: current.recordBytes,
+      partCount: current.partCount,
+      readbackVerified: true,
+      ...(current.eventId ? { eventId: current.eventId } : {}),
+      ...(current.eventDigest ? { eventDigest: current.eventDigest } : {}),
+      ...(current.signatureHex ? { signatureHex: current.signatureHex } : {}),
+      ...(current.retried ? { retried: true } : {}),
+      ...(current.preservedSignature ? { preservedSignature: true } : {}),
+    };
+    this.deliveryByEventId.set(eventId, confirmed);
+    if (this.lastDelivery?.state === 'sealed' && this.lastDelivery.eventId === eventId) {
+      this.lastDelivery = confirmed;
+    }
+    return confirmed;
+  }
+
+  /**
+   * Independent peer readback verification: syncs from public IPNS mailboxes (unless `syncFirst: false`),
+   * locates the target event in the thread log, and cryptographically verifies its digest, deterministic
+   * ID, and P-256 ECDSA signature via `verifyStitchThreadEvent`.
+   */
+  async verifyEventPeerReadback(params: {
+    readonly threadId: string;
+    readonly eventId: string;
+    readonly syncFirst?: boolean;
+  }): Promise<PeerReadbackResult> {
+    if (params.syncFirst !== false) {
+      await this.syncFromPublicIpnsMailboxes();
+    }
+    const thread = this.readThread(params.threadId);
+    if (!thread) {
+      return {
+        ok: false,
+        stage: 'missing-ack',
+        code: 'ERR_PEER_READBACK_MISSING',
+        threadId: params.threadId,
+        eventId: params.eventId,
+        reason: `refused ERR_PEER_READBACK_MISSING: thread "${params.threadId}" not found after peer sync`,
+      };
+    }
+    const ev = this.readThreadEvents(params.threadId).find((e) => e.id === params.eventId);
+    if (!ev) {
+      return {
+        ok: false,
+        stage: 'missing-ack',
+        code: 'ERR_PEER_READBACK_MISSING',
+        threadId: params.threadId,
+        eventId: params.eventId,
+        reason: `refused ERR_PEER_READBACK_MISSING: event "${params.eventId}" not readable after peer sync`,
+      };
+    }
+    const verdict = await verifyStitchThreadEvent({
+      event: ev,
+      thread,
+      pinnedKeys: new Map(),
+    });
+    if (!verdict.ok) {
+      return {
+        ok: false,
+        stage: 'missing-ack',
+        code: 'ERR_PEER_READBACK_MISSING',
+        threadId: params.threadId,
+        eventId: params.eventId,
+        reason: verdict.reason ?? `refused ERR_PEER_READBACK_MISSING: event "${params.eventId}" failed signature verification`,
+      };
+    }
+    return {
+      ok: true,
+      stage: 'peer-readback',
+      threadId: params.threadId,
+      eventId: ev.id,
+      eventDigest: ev.digest,
+      signatureHex: ev.signatureHex,
+      senderPrismId: ev.senderPrismId,
+      verified: true,
+      event: ev,
+    };
+  }
+
+  private lastDelivery: SendDeliveryRecord | null = null;
+  private readonly deliveryByEventId = new Map<string, SendDeliveryRecord>();
 
   private async publishThreadEventToPublicIpns(
     id: PrismInstanceIdentity,
     event: UniversalThreadEvent,
-  ): Promise<void> {
-    this.lastDelivery = await this.publishThreadPayloadSealed(id, event.threadId, {
-      type: 'verdant/thread-event/1',
-      event,
-    });
+    opts?: { readonly retried?: boolean; readonly existingSealedChat?: SealedChatEnvelopePayload; readonly priorAttempts?: number },
+  ): Promise<SendDeliveryRecord> {
+    this.lastDelivery = await this.publishThreadPayloadSealed(
+      id,
+      event.threadId,
+      {
+        type: 'verdant/thread-event/1',
+        event,
+      },
+      opts,
+    );
+    return this.lastDelivery;
   }
 
   /** Mailboxes of the other participants in threads this node is a member of. */
@@ -1749,12 +2578,13 @@ export class VerdantMcpRuntime {
     }
     const prof = (await this.getStudioAdapter().handlePushTool('verdant_push_profile', {})) as Record<string, unknown>;
     if (!prof || prof.prismId !== id.prismId || typeof prof.hpkePublicKey !== 'string') return false;
-    await this.publishRelayPayloadToPublicIpns(
+    const pub = await this.publishRelayPayloadToPublicIpns(
       id as never,
       id.prismId,
       { type: SUBSTRATE_PROFILE_SCHEMA, profile: prof },
       { payloadKind: 'catalog-pin' },
     );
+    if (!pub.ok) return false;
     writeFileSync(stamp, JSON.stringify({ at: new Date().toISOString(), prismId: id.prismId }));
     return true;
   }
@@ -2103,6 +2933,7 @@ export class VerdantMcpRuntime {
     readonly body: string;
     readonly data?: Readonly<Record<string, unknown>>;
     readonly senderOverride?: { readonly prismId: string; readonly kind: ActorKind };
+    readonly retryEventId?: string;
   }): Promise<UniversalThreadEvent> {
     const id = await this.ensureInitialized();
     let thread = this.readThread(params.threadId);
@@ -2114,33 +2945,66 @@ export class VerdantMcpRuntime {
     if (!thread) {
       throw new Error(`refused: unknown thread "${params.threadId}"`);
     }
-    const senderPrismId = params.senderOverride?.prismId ?? id.prismId;
-    const senderKind = params.senderOverride?.kind ?? 'agent';
-    const at = new Date().toISOString();
-    const unsigned = {
-      schema: 'verdant/thread-event/1' as const,
-      threadId: thread.id,
-      kind: params.kind,
-      at,
-      senderPrismId,
-      senderKind,
-      mlsEpoch: thread.mlsEpoch,
-      body: params.body.trim(),
-      ...(params.data ? { data: params.data } : {}),
-    };
-    const digest = blake3Digest(canonicalJson(unsigned));
-    const signatureHex = await signBytesEcdsa(id, te.encode(canonicalJson({ ...unsigned, digest })));
-    const event: UniversalThreadEvent = {
-      ...unsigned,
-      id: `evt-${digest.slice(7, 19)}`,
-      digest,
-      signatureHex,
-      publicKeyJwk: id.publicKeyJwk,
-    };
+    let event: UniversalThreadEvent;
+    let retryOpts:
+      | { readonly retried: true; readonly existingSealedChat?: SealedChatEnvelopePayload; readonly priorAttempts?: number }
+      | undefined;
+    if (params.retryEventId) {
+      const held = this.removeHeldSendByEventId(params.retryEventId);
+      let existingEvent: UniversalThreadEvent | null =
+        held?.threadId === thread.id &&
+        held.inner?.type === 'verdant/thread-event/1' &&
+        held.inner.event &&
+        typeof held.inner.event === 'object'
+          ? (held.inner.event as UniversalThreadEvent)
+          : null;
+      if (!existingEvent) {
+        existingEvent =
+          this.readThreadEvents(thread.id).find(
+            (e) => e.id === params.retryEventId && e.senderPrismId === (params.senderOverride?.prismId ?? id.prismId),
+          ) ?? null;
+      }
+      if (!existingEvent) {
+        if (held) this.upsertHeldSend(held);
+        throw new Error(
+          `refused ERR_UNKNOWN_EVENT: signed event "${params.retryEventId}" not found for retry in thread "${thread.id}"`,
+        );
+      }
+      event = existingEvent;
+      retryOpts = {
+        retried: true,
+        existingSealedChat: held?.sealedChat,
+        priorAttempts: held?.attempts,
+      };
+    } else {
+      const senderPrismId = params.senderOverride?.prismId ?? id.prismId;
+      const senderKind = params.senderOverride?.kind ?? 'agent';
+      const at = new Date().toISOString();
+      const unsigned = {
+        schema: 'verdant/thread-event/1' as const,
+        threadId: thread.id,
+        kind: params.kind,
+        at,
+        senderPrismId,
+        senderKind,
+        mlsEpoch: thread.mlsEpoch,
+        body: params.body.trim(),
+        ...(params.data ? { data: params.data } : {}),
+      };
+      const digest = blake3Digest(canonicalJson(unsigned));
+      const signatureHex = await signBytesEcdsa(id, te.encode(canonicalJson({ ...unsigned, digest })));
+      event = {
+        ...unsigned,
+        id: `evt-${digest.slice(7, 19)}`,
+        digest,
+        signatureHex,
+        publicKeyJwk: id.publicKeyJwk,
+      };
+    }
 
     this.appendThreadEvent(thread.id, event);
     // PRIMARY: Publish verified thread event to public-IPFS IPNS V2 mailbox (zero ntfy dependency)
-    await this.publishThreadEventToPublicIpns(id, event);
+    await this.publishThreadEventToPublicIpns(id, event, retryOpts);
     if (this.streamState?.doc.syncTopic) {
       const relayUrl = this.streamState.doc.stitchRelay ?? '';
       const isRetiredNtfy =
@@ -3278,11 +4142,16 @@ export class VerdantMcpRuntime {
         }
         case 'verdant_thread_send': {
           this.lastDelivery = null;
+          const retryEventId =
+            typeof args.retryEventId === 'string' && args.retryEventId.trim()
+              ? args.retryEventId.trim()
+              : undefined;
           const event = await this.sendThreadEvent({
             threadId: String(args.threadId ?? ''),
             kind: String(args.kind ?? 'message') as ThreadEventKind,
             body: String(args.body ?? ''),
             data: (args.data as Record<string, unknown> | undefined) ?? undefined,
+            ...(retryEventId ? { retryEventId } : {}),
           });
           out = { event, ...(this.lastDelivery ? { delivery: this.lastDelivery } : {}) };
           break;
@@ -3402,13 +4271,13 @@ export class VerdantMcpRuntime {
           let profilePublished = false;
           if (args.publishCleanProfile !== false) {
             const prof = (await this.getStudioAdapter().handlePushTool('verdant_push_profile', {})) as Record<string, unknown>;
-            await this.publishRelayPayloadToPublicIpns(
+            const pub = await this.publishRelayPayloadToPublicIpns(
               id,
               id.prismId,
               { type: SUBSTRATE_PROFILE_SCHEMA, profile: prof },
               { unlinkPrev: true, payloadKind: 'catalog-pin' },
             );
-            profilePublished = true;
+            profilePublished = pub.ok;
           }
           out = { ...archive, profilePublished, unlinkedPlaintextPrev: profilePublished };
           break;
