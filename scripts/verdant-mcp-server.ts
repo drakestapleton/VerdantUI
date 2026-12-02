@@ -130,6 +130,8 @@ const IPNS_SYNC_STATE_FILE = 'ipns-sync-state.json';
 const IPNS_SYNC_STATE_SCHEMA = 'verdant/mcp-ipns-sync-state/1' as const;
 const DEFAULT_MAX_UNRESOLVED_PREDECESSORS_PER_PEER = 64;
 const DEFAULT_MAX_SEEN_ABOVE_GAP_PER_PEER = 2048;
+const DEFAULT_MAX_UNRESOLVED_PAYLOAD_ENVELOPES = 512;
+const DEFAULT_MAX_DEFERRED_MEMBERSHIP_ENVELOPES = 256;
 const DEFAULT_MAX_DISCOVERY_PASSES = 3;
 const DEFAULT_RECOVERY_MAX_PREV_DEPTH = 64;
 const IPNS_MAILBOX_HINT_RE = /^k51[0-9a-z]{50,70}$/;
@@ -196,11 +198,20 @@ export interface PersistedMailboxCheckpoint {
   readonly coverageTruncated?: boolean;
 }
 
+export interface PersistedQueuedEnvelope {
+  readonly digest: string;
+  readonly mailbox?: string;
+  readonly threadId?: string;
+  readonly envelope: VerdantEnvelopeV2;
+}
+
 export interface McpIpnsSyncStateSnapshot {
   readonly schema: typeof IPNS_SYNC_STATE_SCHEMA;
   readonly readerPrismId: string;
   readonly mailboxes: Readonly<Record<string, PersistedMailboxCheckpoint>>;
   readonly staleEpochThreads: Readonly<Record<string, ThreadEpochDriftInfo>>;
+  readonly unresolvedPayloadEnvelopes?: readonly PersistedQueuedEnvelope[];
+  readonly deferredMembershipEnvelopes?: readonly PersistedQueuedEnvelope[];
 }
 
 export type McpDeliveryStatus =
@@ -298,6 +309,10 @@ export interface VerdantMcpRuntimeOptions {
   readonly maxUnresolvedPredecessorsPerPeer?: number;
   /** Maximum seen-above-gap digests retained per peer mailbox before compaction. */
   readonly maxSeenAboveGapPerPeer?: number;
+  /** Maximum unresolved `relayPayloadRef` envelopes persisted across restarts before surfacing coverage truncation. */
+  readonly maxUnresolvedPayloadEnvelopes?: number;
+  /** Maximum deferred membership-mismatch envelopes retained while peer gaps/drift are open. */
+  readonly maxDeferredMembershipEnvelopes?: number;
 }
 
 export type McpLogLevel =
@@ -978,6 +993,8 @@ export class VerdantMcpRuntime {
   private readonly maxRetainedThreadEvents: number;
   private readonly maxUnresolvedPredecessorsPerPeer: number;
   private readonly maxSeenAboveGapPerPeer: number;
+  private readonly maxUnresolvedPayloadEnvelopes: number;
+  private readonly maxDeferredMembershipEnvelopes: number;
   private readonly subscriptions = new Set<string>();
   private readonly subscriptionViewers = new Map<string, string>();
   private readonly notificationListeners = new Set<(notif: McpJsonRpcNotification) => void>();
@@ -1034,6 +1051,14 @@ export class VerdantMcpRuntime {
     this.maxSeenAboveGapPerPeer = Math.max(
       1,
       Math.floor(options.maxSeenAboveGapPerPeer ?? DEFAULT_MAX_SEEN_ABOVE_GAP_PER_PEER),
+    );
+    this.maxUnresolvedPayloadEnvelopes = Math.max(
+      1,
+      Math.floor(options.maxUnresolvedPayloadEnvelopes ?? DEFAULT_MAX_UNRESOLVED_PAYLOAD_ENVELOPES),
+    );
+    this.maxDeferredMembershipEnvelopes = Math.max(
+      1,
+      Math.floor(options.maxDeferredMembershipEnvelopes ?? DEFAULT_MAX_DEFERRED_MEMBERSHIP_ENVELOPES),
     );
     this.github = options.githubBridge ?? createGhCliBridge();
     const openMailboxUrl = (options.openMailboxUrl ?? process.env.VERDANT_OPEN_MAILBOX_URL ?? '').trim();
@@ -1738,8 +1763,10 @@ export class VerdantMcpRuntime {
 
   private lastDelivery: McpDeliveryStatus | null = null;
   private readonly seenIpnsEnvelopeDigests = new Set<string>();
-  /** Verified envelopes whose payload parts could not be read yet; retried on every sync. */
-  private readonly unresolvedIpnsEnvelopes = new Map<string, VerdantEnvelopeV2>();
+  /** Verified envelopes whose `relayPayloadRef` parts could not be read yet; durably persisted and retried on every sync. */
+  private readonly unresolvedIpnsEnvelopes = new Map<string, PersistedQueuedEnvelope>();
+  /** Verified envelopes deferred due to membership mismatch while peer predecessor gaps or epoch drift remain open. */
+  private readonly deferredMembershipEnvelopes = new Map<string, PersistedQueuedEnvelope>();
   private syncStateLoadedForReader: string | null = null;
   private readonly mailboxCheckpoints = new Map<string, MutableMailboxCheckpoint>();
   private readonly staleEpochThreads = new Map<string, ThreadEpochDriftInfo>();
@@ -1749,6 +1776,8 @@ export class VerdantMcpRuntime {
     this.syncStateLoadedForReader = readerPrismId;
     this.mailboxCheckpoints.clear();
     this.staleEpochThreads.clear();
+    this.unresolvedIpnsEnvelopes.clear();
+    this.deferredMembershipEnvelopes.clear();
     if (!existsSync(this.ipnsSyncStatePath)) return;
     try {
       const parsed = JSON.parse(readFileSync(this.ipnsSyncStatePath, 'utf8')) as Partial<McpIpnsSyncStateSnapshot>;
@@ -1795,6 +1824,53 @@ export class VerdantMcpRuntime {
           if (cp.contiguousDigest) this.seenIpnsEnvelopeDigests.add(cp.contiguousDigest);
           if (cp.latestHeadDigest) this.seenIpnsEnvelopeDigests.add(cp.latestHeadDigest);
           for (const d of cp.seenAboveGapDigests) this.seenIpnsEnvelopeDigests.add(d);
+        }
+      }
+      if (Array.isArray(parsed.unresolvedPayloadEnvelopes)) {
+        for (const item of parsed.unresolvedPayloadEnvelopes.slice(0, this.maxUnresolvedPayloadEnvelopes)) {
+          if (
+            !item ||
+            typeof item !== 'object' ||
+            typeof item.digest !== 'string' ||
+            !item.digest ||
+            item.envelope?.schema !== 'verdant/envelope/2' ||
+            item.envelope.digest !== item.digest
+          ) {
+            continue;
+          }
+          const hasRef = Boolean((item.envelope.payload as { relayPayloadRef?: unknown } | undefined)?.relayPayloadRef);
+          if (!hasRef) continue;
+          const mailbox =
+            typeof item.mailbox === 'string' && /^k51[a-z0-9]+$/i.test(item.mailbox) ? item.mailbox : undefined;
+          this.unresolvedIpnsEnvelopes.set(item.digest, {
+            digest: item.digest,
+            ...(mailbox ? { mailbox } : {}),
+            envelope: item.envelope,
+          });
+          this.seenIpnsEnvelopeDigests.add(item.digest);
+        }
+      }
+      if (Array.isArray(parsed.deferredMembershipEnvelopes)) {
+        for (const item of parsed.deferredMembershipEnvelopes.slice(0, this.maxDeferredMembershipEnvelopes)) {
+          if (
+            !item ||
+            typeof item !== 'object' ||
+            typeof item.digest !== 'string' ||
+            !item.digest ||
+            item.envelope?.schema !== 'verdant/envelope/2' ||
+            item.envelope.digest !== item.digest
+          ) {
+            continue;
+          }
+          const mailbox =
+            typeof item.mailbox === 'string' && /^k51[a-z0-9]+$/i.test(item.mailbox) ? item.mailbox : undefined;
+          this.deferredMembershipEnvelopes.set(item.digest, {
+            digest: item.digest,
+            ...(mailbox ? { mailbox } : {}),
+            ...(typeof item.threadId === 'string' && item.threadId ? { threadId: item.threadId } : {}),
+            envelope: item.envelope,
+          });
+          this.seenIpnsEnvelopeDigests.add(item.digest);
         }
       }
       if (parsed.staleEpochThreads && typeof parsed.staleEpochThreads === 'object') {
@@ -1861,11 +1937,15 @@ export class VerdantMcpRuntime {
     for (const [tid, drift] of this.staleEpochThreads.entries()) {
       staleEpochThreads[tid] = drift;
     }
+    const unresolvedPayloadEnvelopes = Array.from(this.unresolvedIpnsEnvelopes.values());
+    const deferredMembershipEnvelopes = Array.from(this.deferredMembershipEnvelopes.values());
     const doc: McpIpnsSyncStateSnapshot = {
       schema: IPNS_SYNC_STATE_SCHEMA,
       readerPrismId,
       mailboxes,
       staleEpochThreads,
+      ...(unresolvedPayloadEnvelopes.length > 0 ? { unresolvedPayloadEnvelopes } : {}),
+      ...(deferredMembershipEnvelopes.length > 0 ? { deferredMembershipEnvelopes } : {}),
     };
     try {
       mkdirSync(this.dataDir, { recursive: true });
@@ -1914,11 +1994,15 @@ export class VerdantMcpRuntime {
         ...(cp.coverageTruncated ? { coverageTruncated: true } : {}),
       };
     }
+    const unresolvedPayloadEnvelopes = Array.from(this.unresolvedIpnsEnvelopes.values());
+    const deferredMembershipEnvelopes = Array.from(this.deferredMembershipEnvelopes.values());
     return {
       schema: IPNS_SYNC_STATE_SCHEMA,
       readerPrismId: this.syncStateLoadedForReader ?? this.identity?.prismId ?? '',
       mailboxes,
       staleEpochThreads: this.getStaleEpochThreads(),
+      ...(unresolvedPayloadEnvelopes.length > 0 ? { unresolvedPayloadEnvelopes } : {}),
+      ...(deferredMembershipEnvelopes.length > 0 ? { deferredMembershipEnvelopes } : {}),
     };
   }
 
@@ -2347,6 +2431,8 @@ export class VerdantMcpRuntime {
     const refused: Array<{ readonly eventId: string; readonly reason: string }> = [];
     let ingested = 0;
     const resumedPeersSet = new Set<string>();
+    const mailboxesReadyForCompaction = new Set<string>();
+    const envelopeByDigest = new Map<string, { readonly envelope: VerdantEnvelopeV2; readonly mailbox?: string }>();
     const localIpns = this.getLocalMailboxIpnsName();
     let syncStateDirty = false;
 
@@ -2728,16 +2814,11 @@ export class VerdantMcpRuntime {
         if (prevKeys !== nextKeys) syncStateDirty = true;
         cp.unresolvedPredecessors = nextUnresolved;
 
-        // Compact seenAboveGapDigests ONLY once every unresolved predecessor is durably resolved and
-        // represented by `contiguousDigest`.
+        // Defer compaction until AFTER `resolveRelayPayload()` confirms zero unresolved `relayPayloadRef`
+        // parts remain for this mailbox, so a restart never loses an envelope whose payload part returned 503.
         if (cp.unresolvedPredecessors.length === 0) {
           if ((headIsFresh || hadPriorUnresolved) && cp.latestHeadDigest) {
-            cp.contiguousDigest = cp.latestHeadDigest;
-            if (cp.latestHeadSeq !== undefined) {
-              cp.contiguousSeq = Math.max(cp.contiguousSeq ?? 0, cp.latestHeadSeq);
-            }
-            cp.seenAboveGapDigests.clear();
-            syncStateDirty = true;
+            mailboxesReadyForCompaction.add(mb);
           }
         } else if (cp.seenAboveGapDigests.size > this.maxSeenAboveGapPerPeer) {
           const keep = Array.from(cp.seenAboveGapDigests).slice(-this.maxSeenAboveGapPerPeer);
@@ -3056,7 +3137,33 @@ export class VerdantMcpRuntime {
       return { rosterAdvanced };
     };
 
-    const collectAndIngestMailboxes = async (
+      const parkUnresolvedPayload = (env: VerdantEnvelopeV2, mailbox: string | undefined) => {
+        if (!this.unresolvedIpnsEnvelopes.has(env.digest)) {
+          if (this.unresolvedIpnsEnvelopes.size >= this.maxUnresolvedPayloadEnvelopes) {
+            const oldestKey = this.unresolvedIpnsEnvelopes.keys().next().value;
+            if (oldestKey !== undefined) this.unresolvedIpnsEnvelopes.delete(oldestKey);
+            if (mailbox) {
+              const cp = this.getOrCreateMailboxCheckpoint(mailbox);
+              cp.coverageTruncated = true;
+              this.emitLogAlert('warning', 'verdant.sync', {
+                code: 'ERR_SYNC_COVERAGE_TRUNCATED',
+                uri: `verdant://mailbox/${mailbox}`,
+                mailbox,
+                retained: this.unresolvedIpnsEnvelopes.size,
+                reason: `unresolved relayPayloadRef storage budget (${this.maxUnresolvedPayloadEnvelopes}) reached for ${mailbox}`,
+              });
+            }
+          }
+          this.unresolvedIpnsEnvelopes.set(env.digest, {
+            digest: env.digest,
+            ...(mailbox ? { mailbox } : {}),
+            envelope: env,
+          });
+          syncStateDirty = true;
+        }
+      };
+
+      const collectAndIngestMailboxes = async (
       mailboxesToPoll: readonly string[],
       opts?: { readonly bypassSeen?: boolean; readonly maxDepth?: number; readonly includeUnresolved?: boolean; readonly skipEvents?: boolean },
     ): Promise<{ readonly rosterAdvanced: boolean }> => {
@@ -3068,6 +3175,7 @@ export class VerdantMcpRuntime {
             maxDepth: opts?.maxDepth,
           });
           for (const env of envelopes) {
+            envelopeByDigest.set(env.digest, { envelope: env, mailbox: mb });
             const relayPayload = await resolveRelayPayload<RelayMsgShape>(
               env,
               this.delegatedRoutingUrl,
@@ -3077,8 +3185,8 @@ export class VerdantMcpRuntime {
             if (relayPayload && typeof relayPayload === 'object') {
               await unwrapRelayPayload(relayPayload, env.senderPrismId, env.digest, mb, unwrapped);
             } else if (!opts?.bypassSeen && (env.payload as { relayPayloadRef?: unknown } | undefined)?.relayPayloadRef) {
-              // Parts not readable yet: kept, so a newer head never buries it (receive-liveness gate).
-              this.unresolvedIpnsEnvelopes.set(env.digest, env);
+              // Parts not readable yet: durably persisted so a newer head or restart never buries it.
+              parkUnresolvedPayload(env, mb);
             }
           }
         } catch {
@@ -3086,20 +3194,47 @@ export class VerdantMcpRuntime {
         }
       }
       if (opts?.includeUnresolved) {
-        for (const [digest, env] of [...this.unresolvedIpnsEnvelopes]) {
+        for (const [digest, entry] of [...this.unresolvedIpnsEnvelopes]) {
           try {
+            envelopeByDigest.set(digest, { envelope: entry.envelope, mailbox: entry.mailbox });
             const relayPayload = await resolveRelayPayload<RelayMsgShape>(
-              env,
+              entry.envelope,
               this.delegatedRoutingUrl,
               hostPartFetch,
               IPNS_READ_VIA_HOST,
             );
             if (relayPayload && typeof relayPayload === 'object') {
               this.unresolvedIpnsEnvelopes.delete(digest);
-              await unwrapRelayPayload(relayPayload, env.senderPrismId, env.digest, undefined, unwrapped);
+              syncStateDirty = true;
+              if (entry.mailbox) {
+                resumedPeersSet.add(entry.mailbox);
+                mailboxesReadyForCompaction.add(entry.mailbox);
+              }
+              await unwrapRelayPayload(relayPayload, entry.envelope.senderPrismId, entry.envelope.digest, entry.mailbox, unwrapped);
             }
           } catch {
-            // kept for the next sync
+            // kept durably for the next sync
+          }
+        }
+        // Re-evaluate previously deferred membership-mismatch envelopes without rolling back monotonic checkpoints.
+        for (const [digest, entry] of [...this.deferredMembershipEnvelopes]) {
+          this.deferredMembershipEnvelopes.delete(digest);
+          syncStateDirty = true;
+          try {
+            envelopeByDigest.set(digest, { envelope: entry.envelope, mailbox: entry.mailbox });
+            const relayPayload = await resolveRelayPayload<RelayMsgShape>(
+              entry.envelope,
+              this.delegatedRoutingUrl,
+              hostPartFetch,
+              IPNS_READ_VIA_HOST,
+            );
+            if (relayPayload && typeof relayPayload === 'object') {
+              await unwrapRelayPayload(relayPayload, entry.envelope.senderPrismId, entry.envelope.digest, entry.mailbox, unwrapped);
+            } else if ((entry.envelope.payload as { relayPayloadRef?: unknown } | undefined)?.relayPayloadRef) {
+              parkUnresolvedPayload(entry.envelope, entry.mailbox);
+            }
+          } catch {
+            // If parts transiently failed, keep it as unresolved payload or drop cleanly
           }
         }
       }
@@ -3178,37 +3313,65 @@ export class VerdantMcpRuntime {
     }
 
     // Emit final refusals for any deferred records/events that could not converge in this sync.
-    const hasAnyUnresolvedGap = Array.from(this.mailboxCheckpoints.values()).some(
-      (cp) => cp.unresolvedPredecessors.length > 0,
-    );
-    const unmarkIfRecoverable = (digest: string, mailbox: string | undefined, threadId: string) => {
+    // Preserve every peer's monotonic `contiguousSeq`/`latestHeadSeq` checkpoints intact: instead of
+    // rolling checkpoints backward, retain only the specific deferred verified envelopes in a bounded
+    // retry queue while any unresolved gap or active epoch drift remains open.
+    const hasAnyUnresolvedGap =
+      Array.from(this.mailboxCheckpoints.values()).some((cp) => cp.unresolvedPredecessors.length > 0) ||
+      this.unresolvedIpnsEnvelopes.size > 0;
+    const parkDeferredMembershipEnvelope = (digest: string, mailbox: string | undefined, threadId: string) => {
       if (!hasAnyUnresolvedGap && !this.getActiveThreadEpochDrift(threadId)) return;
-      this.seenIpnsEnvelopeDigests.delete(digest);
-      if (mailbox) {
-        const cp = this.mailboxCheckpoints.get(mailbox);
-        if (cp) {
-          cp.seenAboveGapDigests.delete(digest);
-          if (cp.contiguousDigest) {
-            this.seenIpnsEnvelopeDigests.delete(cp.contiguousDigest);
-            cp.contiguousDigest = undefined;
-            cp.contiguousSeq = undefined;
+      const source = envelopeByDigest.get(digest);
+      if (!source) return;
+      if (!this.deferredMembershipEnvelopes.has(digest)) {
+        if (this.deferredMembershipEnvelopes.size >= this.maxDeferredMembershipEnvelopes) {
+          const oldestKey = this.deferredMembershipEnvelopes.keys().next().value;
+          if (oldestKey !== undefined) this.deferredMembershipEnvelopes.delete(oldestKey);
+          const targetMb = mailbox ?? source.mailbox;
+          if (targetMb) {
+            const cp = this.getOrCreateMailboxCheckpoint(targetMb);
+            cp.coverageTruncated = true;
+            this.emitLogAlert('warning', 'verdant.sync', {
+              code: 'ERR_SYNC_COVERAGE_TRUNCATED',
+              uri: `verdant://mailbox/${targetMb}`,
+              mailbox: targetMb,
+              retained: this.deferredMembershipEnvelopes.size,
+              reason: `deferred membership retry queue budget (${this.maxDeferredMembershipEnvelopes}) reached`,
+            });
           }
-          if (cp.latestHeadDigest) {
-            this.seenIpnsEnvelopeDigests.delete(cp.latestHeadDigest);
-            cp.latestHeadDigest = undefined;
-            cp.latestHeadSeq = undefined;
-          }
-          syncStateDirty = true;
         }
+        const resolvedMailbox = mailbox ?? source.mailbox;
+        this.deferredMembershipEnvelopes.set(digest, {
+          digest,
+          ...(resolvedMailbox ? { mailbox: resolvedMailbox } : {}),
+          threadId,
+          envelope: source.envelope,
+        });
+        syncStateDirty = true;
       }
     };
     for (const d of deferredThreadRecords) {
       refused.push({ eventId: `thread:${d.msg.thread.id}`, reason: d.reason });
-      unmarkIfRecoverable(d.envelopeDigest, d.mailbox, d.msg.thread.id);
+      parkDeferredMembershipEnvelope(d.envelopeDigest, d.mailbox, d.msg.thread.id);
     }
     for (const d of deferredThreadEvents) {
       refused.push({ eventId: d.event.id || 'unknown', reason: d.reason });
-      unmarkIfRecoverable(d.envelopeDigest, d.mailbox, d.event.threadId);
+      parkDeferredMembershipEnvelope(d.envelopeDigest, d.mailbox, d.event.threadId);
+    }
+
+    // Finalize contiguous checkpoints & compact `seenAboveGapDigests` ONLY for mailboxes whose
+    // predecessor chains AND external `relayPayloadRef` parts are ALL durably resolved.
+    for (const mb of mailboxesReadyForCompaction) {
+      const cp = this.mailboxCheckpoints.get(mb);
+      if (!cp || cp.unresolvedPredecessors.length > 0 || !cp.latestHeadDigest) continue;
+      const hasUnresolvedPayloadForMb = Array.from(this.unresolvedIpnsEnvelopes.values()).some((u) => u.mailbox === mb);
+      if (hasUnresolvedPayloadForMb) continue;
+      cp.contiguousDigest = cp.latestHeadDigest;
+      if (cp.latestHeadSeq !== undefined) {
+        cp.contiguousSeq = Math.max(cp.contiguousSeq ?? 0, cp.latestHeadSeq);
+      }
+      cp.seenAboveGapDigests.clear();
+      syncStateDirty = true;
     }
 
     if (syncStateDirty) {
@@ -3280,13 +3443,15 @@ export class VerdantMcpRuntime {
     };
 
     // PRIMARY: Publish verified thread event to public-IPFS IPNS V2 mailbox (zero ntfy dependency).
-    // When epoch drift remains unresolved after sync, `publishThreadEventToPublicIpns` holds the
-    // draft with `rosterStale: true` and publishes zero ciphertext to the stale roster.
+    // When epoch drift remains unresolved or this node is no longer a member, `publishThreadEventToPublicIpns`
+    // refuses sealing (zero IPNS/relay publish and zero local timeline pollution).
     await this.publishThreadEventToPublicIpns(id, event, senderPrismId);
-    const heldForStaleRoster = Boolean(
-      this.lastDelivery && this.lastDelivery.state === 'held' && this.lastDelivery.rosterStale,
+    const deliveryBlocked = Boolean(
+      this.lastDelivery &&
+        this.lastDelivery.state === 'held' &&
+        (this.lastDelivery.rosterStale || this.lastDelivery.code === 'ERR_NOT_THREAD_MEMBER'),
     );
-    if (heldForStaleRoster) {
+    if (deliveryBlocked) {
       return event;
     }
 
@@ -4455,12 +4620,17 @@ export class VerdantMcpRuntime {
           });
           const delivery = this.getLastDelivery();
           const isStale = Boolean(delivery && delivery.state === 'held' && delivery.rosterStale);
+          const isRefusedHold = Boolean(
+            delivery &&
+              delivery.state === 'held' &&
+              (delivery.rosterStale || delivery.code === 'ERR_NOT_THREAD_MEMBER'),
+          );
           out = {
             event,
             ...(delivery ? { delivery } : {}),
-            ...(isStale && delivery && delivery.state === 'held'
+            ...(isRefusedHold && delivery && delivery.state === 'held'
               ? {
-                  rosterStale: true,
+                  ...(isStale ? { rosterStale: true } : {}),
                   code: delivery.code ?? 'ERR_STALE_THREAD_EPOCH',
                   warning: delivery.reason,
                 }

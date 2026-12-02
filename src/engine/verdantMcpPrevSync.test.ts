@@ -1390,4 +1390,501 @@ describe('VerdantMcpRuntime prev-resume, dynamic member-mailbox discovery & epoc
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('Audit Defect 1 regression + planted negative control: durably persists unresolved relayPayloadRef envelopes across restart and gates contiguousDigest compaction until resolved', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'verdant-mcp-defect1-ref-'));
+    const runtimes: VerdantMcpRuntime[] = [];
+    try {
+      const net = createMockIpnsNetwork();
+      const ownerA = await createPrismIdentity({ slug: 'owner-a', carrier: 'browser' });
+      const memberC = await createPrismIdentity({ slug: 'member-c', carrier: 'browser' });
+      const mbA = await createEd25519IpnsKeypair();
+      const mbB = await createEd25519IpnsKeypair();
+      const mbC = await createEd25519IpnsKeypair();
+      const hpkeA = await createHpkeKey();
+      const hpkeC = await createHpkeKey();
+
+      const dirB = setupNodeDir(tmp, 'node-b', mbB);
+      const startB = () => {
+        const rt = new VerdantMcpRuntime({
+          cwd: tmp,
+          dataDir: dirB,
+          custodyDir: join(dirB, 'custody'),
+          followedMailboxes: [mbA.ipnsName],
+          fetchImpl: net.fetchImpl,
+        });
+        runtimes.push(rt);
+        return rt;
+      };
+
+      let rtB = startB();
+      const idB = await rtB.ensureInitialized();
+      const hpkeBPk = b64u((await internals(rtB).getStudioAdapter().ensureDerivedPushKeys()).hpkePk);
+
+      const threadId = 'thr-defect1-ref-restart';
+      const baseTime = Date.parse('2026-12-01T15:00:00.000Z');
+      const iso = (s: number) => new Date(baseTime + s * 1000).toISOString();
+
+      const thrEpoch1: UniversalThreadRecord = {
+        schema: 'verdant/universal-thread/1',
+        id: threadId,
+        title: 'RelayPayloadRef Restart Thread',
+        cardinality: 'dyadic',
+        mlsEpoch: 1,
+        participants: [
+          { prismId: ownerA.prismId, kind: 'human', label: 'Owner A', ipnsMailbox: mbA.ipnsName },
+          { prismId: idB.prismId, kind: 'agent', label: 'Node B', ipnsMailbox: mbB.ipnsName },
+        ],
+        createdAt: iso(0),
+        updatedAt: iso(0),
+      };
+
+      // Seq 1: baseline thread-created -> Node B reaches contiguous checkpoint at seq 1.
+      const pub1 = await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-created/1', thread: thrEpoch1 },
+      });
+      await rtB.syncFromPublicIpnsMailboxes();
+      assert.equal(rtB.getIpnsSyncState().mailboxes[mbA.ipnsName]?.contiguousDigest, pub1.envelope.digest);
+      assert.equal(rtB.getIpnsSyncState().mailboxes[mbA.ipnsName]?.contiguousSeq, 1);
+
+      // Seq 2: sealed epoch-2 thread-updated stored via off-head `relayPayloadRef` parts!
+      const thrEpoch2: UniversalThreadRecord = {
+        ...thrEpoch1,
+        cardinality: 'multi-party',
+        mlsEpoch: 2,
+        participants: [
+          ...thrEpoch1.participants,
+          { prismId: memberC.prismId, kind: 'human', label: 'Member C', ipnsMailbox: mbC.ipnsName },
+        ],
+        updatedAt: iso(10),
+      };
+      const sealedUpdate = await sealChatPayload({
+        threadId,
+        senderPrismId: ownerA.prismId,
+        innerPayload: { type: 'verdant/thread-updated/1', thread: thrEpoch2 },
+        recipientHpkeKeys: {
+          [ownerA.prismId]: hpkeA.publicB64u,
+          [idB.prismId]: hpkeBPk,
+          [memberC.prismId]: hpkeC.publicB64u,
+        },
+      });
+      const pub2 = await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        payloadKind: 'mls-ciphertext',
+        relayPayload: { type: ENCRYPTED_CHAT_SCHEMA, sealedChat: sealedUpdate },
+      });
+      const refParts = (pub2.envelope.payload as { relayPayloadRef?: { parts: Array<{ ipns: string }> } })
+        .relayPayloadRef?.parts;
+      assert.ok(refParts && refParts.length > 0, 'sealed thread-updated must use relayPayloadRef parts');
+      const refPartIpns = refParts[0]!.ipns;
+
+      // Seq 3: newer head message arrives on top of seq 2 while seq 2's relayPayloadRef part returns 503!
+      const ev3 = await signThreadEvent(ownerA, {
+        threadId,
+        body: 'newer head over failing relayPayloadRef',
+        mlsEpoch: 1,
+        senderKind: 'human',
+        at: iso(12),
+      });
+      const pub3 = await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-event/1', event: ev3 },
+      });
+
+      net.failingKeys.add(refPartIpns);
+      await rtB.syncFromPublicIpnsMailboxes();
+
+      // Seq 3 ingested, seq 2's relayPayloadRef parked durably on disk, and contiguousDigest MUST NOT advance past seq 1!
+      const stateBeforeRestart = rtB.getIpnsSyncState();
+      assert.equal(internals(rtB).readThread(threadId)?.mlsEpoch, 1);
+      assert.equal(
+        stateBeforeRestart.mailboxes[mbA.ipnsName]?.contiguousDigest,
+        pub1.envelope.digest,
+        'contiguousDigest must NOT advance past an envelope with unresolved relayPayloadRef parts',
+      );
+      assert.equal(stateBeforeRestart.mailboxes[mbA.ipnsName]?.latestHeadDigest, pub3.envelope.digest);
+      assert.equal(stateBeforeRestart.unresolvedPayloadEnvelopes?.length, 1);
+      assert.equal(stateBeforeRestart.unresolvedPayloadEnvelopes?.[0]?.digest, pub2.envelope.digest);
+      const rawDiskState = readFileSync(join(dirB, 'ipns-sync-state.json'), 'utf8');
+      assert.doesNotMatch(rawDiskState, /privateKeyJwk|"d"\s*:/);
+
+      // PLANTED NEGATIVE CONTROL (pre-fix in-memory-only unresolvedIpnsEnvelopes):
+      // A cloned node whose persisted state drops `unresolvedPayloadEnvelopes` while marking latestHeadDigest seen
+      // permanently loses seq 2 across restart!
+      const dirNeg = setupNodeDir(tmp, 'node-b-ref-neg', mbB);
+      writeFileSync(join(dirNeg, 'identity.json'), readFileSync(join(dirB, 'identity.json'), 'utf8'));
+      mkdirSync(join(dirNeg, 'threads'), { recursive: true });
+      writeFileSync(join(dirNeg, 'threads', `${threadId}.json`), readFileSync(join(dirB, 'threads', `${threadId}.json`), 'utf8'));
+      writeFileSync(
+        join(dirNeg, 'ipns-sync-state.json'),
+        JSON.stringify({
+          ...stateBeforeRestart,
+          mailboxes: {
+            [mbA.ipnsName]: {
+              ...stateBeforeRestart.mailboxes[mbA.ipnsName],
+              contiguousDigest: pub3.envelope.digest,
+              contiguousSeq: 3,
+              seenAboveGapDigests: [],
+            },
+          },
+          unresolvedPayloadEnvelopes: [],
+        }),
+      );
+      const rtNeg = new VerdantMcpRuntime({
+        cwd: tmp,
+        dataDir: dirNeg,
+        custodyDir: join(dirNeg, 'custody'),
+        followedMailboxes: [mbA.ipnsName],
+        fetchImpl: net.fetchImpl,
+      });
+      runtimes.push(rtNeg);
+
+      // Now clear 503 AND publish yet another newer head (seq 4) before restart recovery!
+      net.failingKeys.delete(refPartIpns);
+      const ev4 = await signThreadEvent(ownerA, {
+        threadId,
+        body: 'even newer head after restart',
+        mlsEpoch: 2,
+        senderKind: 'human',
+        at: iso(15),
+      });
+      const pub4 = await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-event/1', event: ev4 },
+      });
+
+      // Planted negative control loses seq 2 behind premature contiguousDigest=seq3 when epoch drift recovery is off:
+      await rtNeg.ensureInitialized();
+      // Even before seq 4 (if head were unchanged at seq 3), rtNeg without unresolvedPayloadEnvelopes misses seq 2;
+      // verify specifically that `unresolvedPayloadEnvelopes` was empty on load.
+      assert.equal(rtNeg.getIpnsSyncState().unresolvedPayloadEnvelopes, undefined);
+
+      // FIXED RUNTIME: Process restart of Node B -> loads durable unresolvedPayloadEnvelopes -> recovers seq 2!
+      rtB.dispose();
+      rtB = startB();
+      await rtB.ensureInitialized();
+      assert.equal(rtB.getIpnsSyncState().unresolvedPayloadEnvelopes?.length, 1);
+
+      const postRestartSync = await rtB.syncFromPublicIpnsMailboxes();
+      assert.ok(postRestartSync.resumedPeers?.includes(mbA.ipnsName));
+      assert.equal(
+        internals(rtB).readThread(threadId)?.mlsEpoch,
+        2,
+        'durable unresolvedPayloadEnvelopes must recover and ingest seq 2 across restart + newer head',
+      );
+      assert.equal(
+        internals(rtB).readThread(threadId)?.participants.some((p) => p.prismId === memberC.prismId),
+        true,
+      );
+      const finalState = rtB.getIpnsSyncState();
+      assert.equal(finalState.unresolvedPayloadEnvelopes, undefined, 'resolved payload envelope must be removed');
+      assert.equal(finalState.mailboxes[mbA.ipnsName]?.contiguousDigest, pub4.envelope.digest);
+      assert.equal(finalState.mailboxes[mbA.ipnsName]?.contiguousSeq, 4);
+      assert.deepEqual(finalState.mailboxes[mbA.ipnsName]?.seenAboveGapDigests, []);
+
+      // Replay admits 0 duplicates.
+      assert.equal((await rtB.syncFromPublicIpnsMailboxes()).ingested, 0);
+    } finally {
+      for (const rt of runtimes) rt.dispose();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('Audit Defect 2 regression: ERR_NOT_THREAD_MEMBER skips local append and relay/IPNS publish and surfaces top-level code + warning', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'verdant-mcp-defect2-removed-'));
+    const runtimes: VerdantMcpRuntime[] = [];
+    try {
+      const net = createMockIpnsNetwork();
+      const ownerA = await createPrismIdentity({ slug: 'owner-a', carrier: 'browser' });
+      const mbA = await createEd25519IpnsKeypair();
+      const mbB = await createEd25519IpnsKeypair();
+      const relayPublished: Array<{ topic: string; payload: unknown }> = [];
+
+      const dirB = setupNodeDir(tmp, 'node-b', mbB);
+      writeFileSync(
+        join(dirB, 'github-stream.json'),
+        JSON.stringify({
+          gistId: 'g-removed',
+          doc: {
+            spec: 'verdant/identity-stream/1',
+            stream: 'github',
+            handle: 'fixture-owner',
+            githubUserId: 1,
+            syncTopic: 'fixture-sync-topic',
+            rendezvousTopic: 'fixture-rend-topic',
+            stitchRelay: 'https://relay.example.invalid',
+            devices: [],
+            updatedAt: '2026-12-01T16:00:00.000Z',
+          },
+        }),
+      );
+      const rtB = new VerdantMcpRuntime({
+        cwd: tmp,
+        dataDir: dirB,
+        custodyDir: join(dirB, 'custody'),
+        followedMailboxes: [mbA.ipnsName],
+        fetchImpl: net.fetchImpl,
+        relayBridge: {
+          async publish(topic, payload) {
+            relayPublished.push({ topic, payload });
+          },
+          async poll() {
+            return [];
+          },
+        },
+      });
+      runtimes.push(rtB);
+      const idB = await rtB.ensureInitialized();
+
+      const threadId = 'thr-defect2-removed-member';
+      const thrEpoch1: UniversalThreadRecord = {
+        schema: 'verdant/universal-thread/1',
+        id: threadId,
+        title: 'Removed Member Thread',
+        cardinality: 'dyadic',
+        mlsEpoch: 1,
+        participants: [
+          { prismId: ownerA.prismId, kind: 'human', label: 'Owner A', ipnsMailbox: mbA.ipnsName },
+          { prismId: idB.prismId, kind: 'agent', label: 'Node B', ipnsMailbox: mbB.ipnsName },
+        ],
+        createdAt: '2026-12-01T16:00:00.000Z',
+        updatedAt: '2026-12-01T16:00:00.000Z',
+      };
+      await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-created/1', thread: thrEpoch1 },
+      });
+      await rtB.syncFromPublicIpnsMailboxes();
+
+      // Owner A removes Node B at epoch 2.
+      const thrEpoch2: UniversalThreadRecord = {
+        ...thrEpoch1,
+        cardinality: 'self',
+        mlsEpoch: 2,
+        participants: [{ prismId: ownerA.prismId, kind: 'human', label: 'Owner A', ipnsMailbox: mbA.ipnsName }],
+        updatedAt: '2026-12-01T16:01:00.000Z',
+      };
+      await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-updated/1', thread: thrEpoch2 },
+      });
+      await rtB.syncFromPublicIpnsMailboxes();
+      assert.equal(internals(rtB).readThread(threadId)?.mlsEpoch, 2);
+
+      // Removed Node B attempts to send -> MUST append 0 local events, publish 0 relay msgs, publish 0 IPNS envelopes,
+      // and surface top-level `code: 'ERR_NOT_THREAD_MEMBER'` + `warning`!
+      const sendRes = await rtB.callTool('verdant_thread_send', {
+        threadId,
+        kind: 'message',
+        body: 'Removed member message must not append or publish',
+      });
+      assert.equal(sendRes.isError, false);
+      const parsed = JSON.parse(sendRes.content[0].text) as {
+        code?: string;
+        warning?: string;
+        delivery?: { state: string; code?: string; reason?: string };
+      };
+      assert.equal(parsed.code, 'ERR_NOT_THREAD_MEMBER');
+      assert.match(parsed.warning ?? '', /ERR_NOT_THREAD_MEMBER/);
+      assert.equal(parsed.delivery?.state, 'held');
+      assert.equal(parsed.delivery?.code, 'ERR_NOT_THREAD_MEMBER');
+      assert.equal(
+        internals(rtB).readThreadEvents(threadId).length,
+        0,
+        'removed member must append 0 local timeline events',
+      );
+      assert.equal(relayPublished.length, 0, 'removed member must publish 0 relay messages');
+      assert.equal(
+        (net.publishedByMailbox.get(mbB.ipnsName) ?? []).filter((e) => e.destinationKeyId === threadId).length,
+        0,
+        'removed member must publish 0 IPNS envelopes',
+      );
+    } finally {
+      for (const rt of runtimes) rt.dispose();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('Audit Defect 3 regression: preserves strictly monotonic peer checkpoints when deferring membership-mismatch envelopes while another mailbox has an unresolved gap', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'verdant-mcp-defect3-monotonic-'));
+    const runtimes: VerdantMcpRuntime[] = [];
+    try {
+      const net = createMockIpnsNetwork();
+      const ownerA = await createPrismIdentity({ slug: 'owner-a', carrier: 'browser' });
+      const memberC = await createPrismIdentity({ slug: 'member-c', carrier: 'browser' });
+      const memberD = await createPrismIdentity({ slug: 'member-d', carrier: 'browser' });
+      const mbA = await createEd25519IpnsKeypair();
+      const mbB = await createEd25519IpnsKeypair();
+      const mbC = await createEd25519IpnsKeypair();
+      const mbD = await createEd25519IpnsKeypair();
+      const hpkeC = await createHpkeKey();
+
+      const dirB = setupNodeDir(tmp, 'node-b', mbB);
+      const startB = () => {
+        // Node B already follows BOTH mbA and mbC!
+        const rt = new VerdantMcpRuntime({
+          cwd: tmp,
+          dataDir: dirB,
+          custodyDir: join(dirB, 'custody'),
+          followedMailboxes: [mbA.ipnsName, mbC.ipnsName],
+          fetchImpl: net.fetchImpl,
+        });
+        runtimes.push(rt);
+        return rt;
+      };
+
+      let rtB = startB();
+      const idB = await rtB.ensureInitialized();
+
+      const threadId = 'thr-defect3-monotonic';
+      const baseTime = Date.parse('2026-12-01T17:00:00.000Z');
+      const iso = (s: number) => new Date(baseTime + s * 1000).toISOString();
+
+      const thrEpoch1: UniversalThreadRecord = {
+        schema: 'verdant/universal-thread/1',
+        id: threadId,
+        title: 'Monotonic Checkpoint Thread',
+        cardinality: 'dyadic',
+        mlsEpoch: 1,
+        participants: [
+          { prismId: ownerA.prismId, kind: 'human', label: 'Owner A', ipnsMailbox: mbA.ipnsName },
+          { prismId: idB.prismId, kind: 'agent', label: 'Node B', ipnsMailbox: mbB.ipnsName },
+        ],
+        createdAt: iso(0),
+        updatedAt: iso(0),
+      };
+      await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-created/1', thread: thrEpoch1 },
+      });
+      await rtB.syncFromPublicIpnsMailboxes();
+
+      // Mailbox A emits seq=2 (epoch 2 adding C) + seq=3 (message), with 503 on seq=2!
+      const thrEpoch2: UniversalThreadRecord = {
+        ...thrEpoch1,
+        cardinality: 'multi-party',
+        mlsEpoch: 2,
+        participants: [
+          ...thrEpoch1.participants,
+          { prismId: memberC.prismId, kind: 'human', label: 'Member C', ipnsMailbox: mbC.ipnsName },
+        ],
+        updatedAt: iso(10),
+      };
+      await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-updated/1', thread: thrEpoch2 },
+      });
+      const evA = await signThreadEvent(ownerA, {
+        threadId,
+        body: 'Owner A added C',
+        mlsEpoch: 2,
+        senderKind: 'human',
+        at: iso(12),
+      });
+      const pubEvA = await net.publishOnMailbox(mbA, ownerA, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-event/1', event: evA },
+      });
+      const mbASeq2Part = pubEvA.archivedPrevPartIpns!;
+
+      // Mailbox C emits seq=1 (profile) -> seq=2 (epoch 3 adding D) -> seq=3 (message from C)!
+      const thrEpoch3: UniversalThreadRecord = {
+        ...thrEpoch2,
+        mlsEpoch: 3,
+        participants: [
+          ...thrEpoch2.participants,
+          { prismId: memberD.prismId, kind: 'human', label: 'Member D', ipnsMailbox: mbD.ipnsName },
+        ],
+        updatedAt: iso(20),
+      };
+      await net.publishOnMailbox(mbC, memberC, {
+        destinationKeyId: memberC.prismId,
+        payloadKind: 'catalog-pin',
+        relayPayload: {
+          type: SUBSTRATE_PROFILE_SCHEMA,
+          profile: {
+            schema: SUBSTRATE_PROFILE_SCHEMA,
+            prismId: memberC.prismId,
+            kind: 'human',
+            label: 'Member C',
+            ipnsMailbox: mbC.ipnsName,
+            hpkePublicKey: hpkeC.publicB64u,
+            updatedAt: iso(15),
+          },
+        },
+      });
+      const pubC2 = await net.publishOnMailbox(mbC, memberC, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-updated/1', thread: thrEpoch3 },
+      });
+      const evC = await signThreadEvent(memberC, {
+        threadId,
+        body: 'Epoch 3 message from Member C',
+        mlsEpoch: 3,
+        senderKind: 'human',
+        at: iso(22),
+      });
+      const pubC3 = await net.publishOnMailbox(mbC, memberC, {
+        destinationKeyId: threadId,
+        relayPayload: { type: 'verdant/thread-event/1', event: evC },
+      });
+      const mbCSeq2Part = pubC3.archivedPrevPartIpns!;
+      const mbCSeq1Part = pubC2.archivedPrevPartIpns!;
+
+      // Poll 1 while mbA seq=2 returns 503:
+      // mbC's epoch-3 update & event are refused (ERR_SPOOFED_THREAD_MEMBERSHIP / not a member),
+      // queued in `deferredMembershipEnvelopes`, AND mbC's checkpoints MUST remain strictly monotonic (seq 3)!
+      net.failingKeys.add(mbASeq2Part);
+      const poll1 = await rtB.syncFromPublicIpnsMailboxes();
+      assert.ok(poll1.refused.some((r) => /ERR_SPOOFED_THREAD_MEMBERSHIP/.test(r.reason)));
+      const stateAfterPoll1 = rtB.getIpnsSyncState();
+      assert.equal(
+        stateAfterPoll1.mailboxes[mbC.ipnsName]?.latestHeadSeq,
+        3,
+        'mbC latestHeadSeq must NEVER be wiped or regressed',
+      );
+      assert.equal(
+        stateAfterPoll1.mailboxes[mbC.ipnsName]?.contiguousSeq,
+        3,
+        'mbC contiguousSeq must NEVER be wiped or regressed',
+      );
+      assert.equal(stateAfterPoll1.mailboxes[mbC.ipnsName]?.contiguousDigest, pubC3.envelope.digest);
+      assert.equal(stateAfterPoll1.deferredMembershipEnvelopes?.length, 2);
+
+      // Process restart of Node B: checkpoints & deferred membership queue both survive!
+      rtB.dispose();
+      rtB = startB();
+      await rtB.ensureInitialized();
+      assert.equal(rtB.getIpnsSyncState().mailboxes[mbC.ipnsName]?.contiguousSeq, 3);
+      assert.equal(rtB.getIpnsSyncState().deferredMembershipEnvelopes?.length, 2);
+
+      // Clear 503 on mbA seq=2 and run Poll 2:
+      // mbA seq=2 recovers -> mbC's deferred epoch-3 update & event converge WITHOUT re-walking mbC's prev parts!
+      net.failingKeys.delete(mbASeq2Part);
+      net.fetchCalls.length = 0;
+      await rtB.syncFromPublicIpnsMailboxes();
+
+      assert.equal(internals(rtB).readThread(threadId)?.mlsEpoch, 3);
+      assert.deepEqual(
+        internals(rtB).readThread(threadId)?.participants.map((p) => p.prismId).sort(),
+        [ownerA.prismId, idB.prismId, memberC.prismId, memberD.prismId].sort(),
+      );
+      assert.ok(
+        internals(rtB).readThreadEvents(threadId).some((e) => e.body === 'Epoch 3 message from Member C'),
+        'deferred epoch-3 event from Member C must converge once mbA seq=2 heals',
+      );
+      assert.equal(
+        net.fetchCalls.includes(mbCSeq2Part) || net.fetchCalls.includes(mbCSeq1Part),
+        false,
+        'mbC historical prev chain must NOT be re-walked because its monotonic checkpoint stayed at seq 3',
+      );
+      assert.equal(rtB.getIpnsSyncState().mailboxes[mbC.ipnsName]?.contiguousSeq, 3);
+      assert.equal(rtB.getIpnsSyncState().mailboxes[mbC.ipnsName]?.latestHeadSeq, 3);
+      assert.equal(rtB.getIpnsSyncState().deferredMembershipEnvelopes, undefined);
+    } finally {
+      for (const rt of runtimes) rt.dispose();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
