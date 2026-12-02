@@ -31,9 +31,32 @@ export const PART_SEAL_SCHEMA = 'verdant-ui/part-seal/1' as const;
 export type StewardAction = 'maintain' | 'publish' | 'curate' | 'moderate';
 export const STEWARD_ACTIONS: readonly StewardAction[] = ['maintain', 'publish', 'curate', 'moderate'] as const;
 
-/** Normalize action lists into deduplicated, sorted valid StewardActions. */
+/** Normalize action lists into deduplicated, sorted valid StewardActions (strings only). */
 export function normalizeStewardActions(actions: readonly unknown[]): StewardAction[] {
-  return [...new Set(actions.filter((a): a is StewardAction => STEWARD_ACTIONS.includes(String(a) as StewardAction)))].sort();
+  return [...new Set(actions.filter((a): a is StewardAction => typeof a === 'string' && STEWARD_ACTIONS.includes(a as StewardAction)))].sort();
+}
+
+/** Validate and normalize action lists; refuses non-string, wildcard, or unsupported entries. */
+export function parseStewardActions(
+  actions: readonly unknown[],
+): { readonly ok: true; readonly actions: StewardAction[] } | { readonly ok: false; readonly reason: string } {
+  const unsupported: string[] = [];
+  const valid: StewardAction[] = [];
+  for (const a of actions) {
+    if (typeof a === 'string' && STEWARD_ACTIONS.includes(a as StewardAction)) {
+      valid.push(a as StewardAction);
+    } else {
+      unsupported.push(typeof a === 'string' ? a : String(a));
+    }
+  }
+  if (unsupported.length > 0) {
+    return { ok: false, reason: `ERR_UNSUPPORTED_ACTION: unsupported action(s) ${unsupported.join(', ')}` };
+  }
+  const normalized = [...new Set(valid)].sort();
+  if (normalized.length === 0) {
+    return { ok: false, reason: 'ERR_NO_ACTIONS: an admission must grant at least one action' };
+  }
+  return { ok: true, actions: normalized };
 }
 
 /** Asking to serve in a context. It confers no authority. */
@@ -125,10 +148,9 @@ export function admitEnrollment(params: {
   if (authorized.length < signers.length) {
     return { ok: false, reason: `ERR_SIGNER_SCOPE: a signer is not authorized to admit stewards for ${ctx}` };
   }
-  const actions = normalizeStewardActions(params.actions);
-  if (actions.length === 0) {
-    return { ok: false, reason: 'ERR_NO_ACTIONS: an admission must grant at least one action' };
-  }
+  const parsedActions = parseStewardActions(params.actions);
+  if (!parsedActions.ok) return parsedActions;
+  const actions = parsedActions.actions;
   if (authorized.length < quorum!) return { ok: false, reason: `ERR_QUORUM: ${authorized.length} of ${quorum} required signers for ${ctx}` };
   return {
     ok: true,
@@ -367,7 +389,7 @@ export function foldStewardship(events: readonly StewardshipEvent[], isTrustedRo
   const enrollments = new Map<string, EnrollmentRequest>();
   const pending = new Map<string, { approvals: StewardApproval[]; actions: StewardAction[] }>();
   const refusedPreThreshold = new Map<string, { eventId: string; signer: string; actions: StewardAction[] }[]>();
-  const reviewAlerts: HistoricalQuorumReviewAlert[] = [];
+  const reviewAlertsByEnrollment = new Map<string, HistoricalQuorumReviewAlert>();
   const refusals: string[] = [];
   for (const e of ordered) {
     if (seenEventIds.has(e.id)) continue;
@@ -397,8 +419,9 @@ export function foldStewardship(events: readonly StewardshipEvent[], isTrustedRo
       const req = enrollments.get(String(d.enrollment ?? ''));
       if (!req) { refusals.push(`${e.id}: admission names no enrollment`); continue; }
       if (grants.some((g) => g.enrollment === req.id)) continue;
-      const actions = normalizeStewardActions(Array.isArray(d.actions) ? d.actions : []);
-      if (actions.length === 0) { refusals.push(`${e.id}: ERR_NO_ACTIONS: admission names no valid actions`); continue; }
+      const parsedActions = parseStewardActions(Array.isArray(d.actions) ? d.actions : []);
+      if (!parsedActions.ok) { refusals.push(`${e.id}: ${parsedActions.reason}`); continue; }
+      const actions = parsedActions.actions;
       if (e.senderPrismId === req.applicant) {
         refusals.push(`${e.id}: ERR_SELF_ADMISSION: an applicant cannot sign their own admission`);
         continue;
@@ -432,18 +455,21 @@ export function foldStewardship(events: readonly StewardshipEvent[], isTrustedRo
       if (res.ok) {
         grants.push({ ...res.grant, approvalEventIds: nextApprovals.map((a) => a.eventId) });
         pending.delete(req.id);
+        reviewAlertsByEnrollment.delete(req.id);
       } else if (/ERR_QUORUM/.test(res.reason)) {
         pending.set(req.id, { approvals: nextApprovals, actions });
         const refusedPrior = (refusedPreThreshold.get(req.id) ?? []).filter(
           (r) => r.actions.join(',') === actions.join(',') && !signers.includes(r.signer),
         );
-        if (refusedPrior.length > 0 && signers.length + refusedPrior.length >= quorum && !reviewAlerts.some((a) => a.enrollmentId === req.id)) {
-          reviewAlerts.push({
+        if (refusedPrior.length > 0 && signers.length + refusedPrior.length >= quorum) {
+          reviewAlertsByEnrollment.set(req.id, {
             enrollmentId: req.id,
             context: req.context,
             refusedEventIds: refusedPrior.map((r) => r.eventId),
             detail: `Excluded earlier approval(s) signed before a threshold was recorded for ${req.context}; valid approvals stand at ${signers.length} of ${quorum}.`,
           });
+        } else {
+          reviewAlertsByEnrollment.delete(req.id);
         }
       } else {
         refusals.push(`${e.id}: ${res.reason}`);
@@ -459,7 +485,14 @@ export function foldStewardship(events: readonly StewardshipEvent[], isTrustedRo
       actions: [...entry.actions],
     };
   }
-  return { grants, thresholds, enrollments: [...enrollments.values()], pendingAdmissions, reviewAlerts, refusals };
+  return {
+    grants,
+    thresholds,
+    enrollments: [...enrollments.values()],
+    pendingAdmissions,
+    reviewAlerts: [...reviewAlertsByEnrollment.values()],
+    refusals,
+  };
 }
 
 /** Pending enrollment requests that have not yet been admitted as a StewardGrant. */
@@ -515,10 +548,9 @@ export function buildStewardGrantData(params: {
 }): { readonly ok: true; readonly data: StewardGrantPayload } | { readonly ok: false; readonly reason: string } {
   const eligibility = canAdmitEnrollment(params.state, params.pending, params.viewer, params.at);
   if (!eligibility.ok) return eligibility;
-  const actions = normalizeStewardActions(params.actions);
-  if (actions.length === 0) {
-    return { ok: false, reason: 'ERR_NO_ACTIONS: an admission must grant at least one action' };
-  }
+  const parsedActions = parseStewardActions(params.actions);
+  if (!parsedActions.ok) return parsedActions;
+  const actions = parsedActions.actions;
   if (params.pending.lockedActions && params.pending.lockedActions.join(',') !== actions.join(',')) {
     return {
       ok: false,
@@ -721,12 +753,13 @@ export function proposalGovernanceGap(
     }
   }
   const receivedSignatures = [...receivedBySigner.values()];
+  const effectiveSigners = new Set(proposal.signedBy ?? []);
+  const ineffectiveSignatures = receivedSignatures.filter((s) => !effectiveSigners.has(s.signer));
   const missingGrant = !stewardship.grants.some((g) => g.context === proposal.context && !g.revokedAt);
   const missingThreshold = stewardship.thresholds[proposal.context] === undefined;
 
-  if (receivedSignatures.length === 0 && !missingThreshold) return null;
-
-  if (receivedSignatures.length > 0 && (missingGrant || missingThreshold || (proposal.signedBy ?? []).length === 0)) {
+  if (receivedSignatures.length > 0 && (missingGrant || missingThreshold || ineffectiveSignatures.length > 0)) {
+    const surfaced = ineffectiveSignatures.length > 0 ? ineffectiveSignatures : receivedSignatures;
     const missingParts = [
       ...(missingGrant ? ['signed steward grant'] : []),
       ...(missingThreshold ? ['signing threshold'] : []),
@@ -736,18 +769,22 @@ export function proposalGovernanceGap(
       : `signer had no effective steward grant for ${proposal.context} at signing time`;
     return {
       context: proposal.context,
-      receivedSignatures,
+      receivedSignatures: surfaced,
       missingGrant,
       missingThreshold,
-      summary: `Received ${receivedSignatures.length} signature(s) — not yet an effective decision (${missingText}). Supply existing signed governance records rather than requesting a duplicate signature.`,
+      summary: `Received ${surfaced.length} signature(s) — not yet an effective decision (${missingText}). Supply existing signed governance records rather than requesting a duplicate signature.`,
     };
   }
 
-  return {
-    context: proposal.context,
-    receivedSignatures: [],
-    missingGrant,
-    missingThreshold: true,
-    summary: `No signing threshold is recorded for ${proposal.context} yet.`,
-  };
+  if (missingThreshold) {
+    return {
+      context: proposal.context,
+      receivedSignatures: [],
+      missingGrant,
+      missingThreshold: true,
+      summary: `No signing threshold is recorded for ${proposal.context} yet.`,
+    };
+  }
+
+  return null;
 }

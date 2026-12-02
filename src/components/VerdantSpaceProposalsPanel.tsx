@@ -607,7 +607,7 @@ export const VerdantSpaceProposalsPanel: FC = () => {
                               state: liveStewardship,
                               pending: livePending,
                               viewer: liveSnap.localPrismId,
-                              actions: livePending.lockedActions ?? selectedActions,
+                              actions: selectedActions,
                               at: liveAt,
                             });
                             if (!built.ok) {
@@ -740,13 +740,18 @@ export const VerdantSpaceProposalsPanel: FC = () => {
 
             // Recheck verified destination and current signed roster live right before signing.
             const liveSnap = client.getSnapshot();
+            const liveApplicant = liveSnap.localPrismId;
+            if (!liveApplicant) {
+              setNote('Not sent: ERR_NO_APPLICANT: no active human profile is loaded');
+              return;
+            }
             const liveEvents = Object.values(liveSnap.eventsByThread).flat();
             const liveStewardship = foldStewardship(liveEvents, isRootKey);
             const targetThreadChoice =
               selectedDestThreadId ?? (destResolution.status === 'resolved' ? destResolution.destination.threadId : null);
             const liveDest = resolveEnrollmentDestinations({
               targetContext: trimmedContext,
-              applicantPrismId: liveSnap.localPrismId,
+              applicantPrismId: liveApplicant,
               threads: liveSnap.threads,
               eventsByThread: liveSnap.eventsByThread,
               threadSpaceMap: liveSnap.threadSpaceMap,
@@ -761,7 +766,7 @@ export const VerdantSpaceProposalsPanel: FC = () => {
             }
             void send('enroll', liveDest.destination.threadId, `Steward enrollment request for ${trimmedContext}`, {
               schema: STEWARD_ENROLLMENT_SCHEMA,
-              applicant: me,
+              applicant: liveApplicant,
               context: trimmedContext,
               work: trimmedWork,
               evidence: [],
@@ -769,7 +774,7 @@ export const VerdantSpaceProposalsPanel: FC = () => {
               if (res.ok && 'event' in res && res.event) {
                 const receipt: StoredEnrollmentReceipt = {
                   eventId: res.event.id,
-                  applicant: me,
+                  applicant: liveApplicant,
                   context: trimmedContext,
                   work: trimmedWork,
                   threadId: liveDest.destination.threadId,
@@ -878,9 +883,20 @@ export const VerdantSpaceProposalsPanel: FC = () => {
                   </div>
                 </div>
               ) : (
-                <p className="mt-1 text-amber-700 dark:text-amber-300">
-                  Cannot send yet: {destResolution.reason}
-                </p>
+                <div className="mt-1 space-y-1">
+                  <p className="text-amber-700 dark:text-amber-300">
+                    Cannot send yet: {destResolution.reason}
+                  </p>
+                  {selectedDestThreadId && destResolution.eligible.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDestThreadId(null)}
+                      className="cursor-pointer underline text-slate-600 hover:text-slate-900 dark:text-slate-300"
+                    >
+                      Choose another receiving thread
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}

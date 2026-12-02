@@ -384,6 +384,39 @@ describe('stewardship from signed Space events', () => {
     );
     assert.ok(stEmpty.refusals.some((r) => /g-empty.*ERR_NO_ACTIONS/.test(r)));
     assert.equal(mayAct(stEmpty.grants, 'prism:maint', 'releases', 'publish', ms(9)).ok, false);
+
+    // 5. Unsupported / wildcard / non-string actions are explicitly refused (never silently stripped).
+    const wildcardDraft = buildStewardGrantData({
+      state: stBase,
+      pending: selfPend,
+      viewer: 'prism:root',
+      actions: ['maintain', '*' as unknown as 'maintain'],
+      at: ms(8),
+    });
+    assert.equal(wildcardDraft.ok, false);
+    if (!wildcardDraft.ok) assert.match(wildcardDraft.reason, /ERR_UNSUPPORTED_ACTION/);
+    const wildcardAdmit = admitEnrollment({
+      request: req('prism:new', 'releases'),
+      signers: ['prism:first'],
+      actions: ['maintain', 'admin' as unknown as 'maintain'],
+      grants: [bootstrapGrant(POLICY, 'releases', 'prism:first', ['maintain'], T(0), 'g0')],
+      policy: POLICY,
+      at: T(2),
+      id: 'g-wildcard',
+    });
+    assert.equal(wildcardAdmit.ok, false);
+    if (!wildcardAdmit.ok) assert.match(wildcardAdmit.reason, /ERR_UNSUPPORTED_ACTION/);
+    const stUnsupported = foldStewardship(
+      [
+        ...base,
+        e('g-wild', 'prism:root', 8, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-self', actions: ['publish', '*'] }),
+        e('g-num', 'prism:root', 9, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-self', actions: ['publish', 42] }),
+      ],
+      ROOT,
+    );
+    assert.ok(stUnsupported.refusals.some((r) => /g-wild.*ERR_UNSUPPORTED_ACTION/.test(r)));
+    assert.ok(stUnsupported.refusals.some((r) => /g-num.*ERR_UNSUPPORTED_ACTION/.test(r)));
+    assert.equal(mayAct(stUnsupported.grants, 'prism:maint', 'releases', 'publish', ms(10)).ok, false);
   });
 
   it('receiverCorrection gate: a refused pre-threshold approval has zero approval effect and never satisfies a later threshold', () => {
@@ -428,8 +461,72 @@ describe('stewardship from signed Space events', () => {
     assert.deepEqual(grant.grantedBy, ['prism:co', 'prism:root']);
     assert.deepEqual(grant.approvalEventIds, ['g-later', 'g-root-fresh']);
     assert.equal(grant.approvalEventIds?.includes('g-early'), false);
+    assert.deepEqual(stAdmitted.reviewAlerts, [], 'clean post-threshold admission must clear reviewAlerts');
     assert.ok(mayAct(stAdmitted.grants, 'prism:target', 'releases', 'maintain', ms(9)).ok);
     assert.ok(mayAct(stAdmitted.grants, 'prism:target', 'releases', 'curate', ms(9)).ok);
+
+    // Threshold=3 progression: reviewAlerts updates count as valid approvals advance and clears
+    // once the excluded pre-threshold signer re-signs or quorum is cleanly admitted.
+    const t3Base = [
+      e('b3', 'prism:root', 0, { schema: STEWARD_BOOTSTRAP_SCHEMA, contexts: ['studio-a', 'studio-b'] }),
+      // Bootstrap prism:co1 and prism:co2 via threshold=1 on studio-a first, then test pre-threshold on studio-b.
+      e('ta1', 'prism:root', 1, { schema: STEWARD_THRESHOLD_SCHEMA, context: 'studio-a', threshold: 1 }),
+      e('enr-t3', 'prism:app3', 2, { schema: STEWARD_ENROLLMENT_SCHEMA, applicant: 'prism:app3', context: 'studio-b', work: 'ops', evidence: [] }),
+      // Early refused vote by prism:root on studio-b before any threshold exists.
+      e('g3-early-root', 'prism:root', 3, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+      e('tb1', 'prism:root', 4, { schema: STEWARD_THRESHOLD_SCHEMA, context: 'studio-b', threshold: 1 }),
+      e('enr-c1', 'prism:co1', 5, { schema: STEWARD_ENROLLMENT_SCHEMA, applicant: 'prism:co1', context: 'studio-b', work: 'm1', evidence: [] }),
+      e('g-c1', 'prism:root', 6, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-c1', actions: ['maintain'] }),
+      e('enr-c2', 'prism:co2', 7, { schema: STEWARD_ENROLLMENT_SCHEMA, applicant: 'prism:co2', context: 'studio-b', work: 'm2', evidence: [] }),
+      e('g-c2', 'prism:root', 8, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-c2', actions: ['maintain'] }),
+      e('enr-c3', 'prism:co3', 9, { schema: STEWARD_ENROLLMENT_SCHEMA, applicant: 'prism:co3', context: 'studio-b', work: 'm3', evidence: [] }),
+      e('g-c3', 'prism:root', 10, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-c3', actions: ['maintain'] }),
+      e('tb3', 'prism:root', 11, { schema: STEWARD_THRESHOLD_SCHEMA, context: 'studio-b', threshold: 3 }),
+    ];
+    // 1 of 3 valid (+ 1 refused early = 2 < 3): no false-completion alert yet.
+    const stT3_1 = foldStewardship(
+      [...t3Base, e('g3-v1', 'prism:co1', 12, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] })],
+      ROOT,
+    );
+    assert.deepEqual(stT3_1.reviewAlerts, []);
+
+    // 2 of 3 valid (+ 1 refused early = 3 >= 3): alert surfaces with updated 2-of-3 count.
+    const stT3_2 = foldStewardship(
+      [
+        ...t3Base,
+        e('g3-v1', 'prism:co1', 12, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+        e('g3-v2', 'prism:co2', 13, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+      ],
+      ROOT,
+    );
+    assert.equal(stT3_2.reviewAlerts.length, 1);
+    assert.match(stT3_2.reviewAlerts[0]!.detail, /2 of 3/);
+    assert.deepEqual(stT3_2.reviewAlerts[0]!.refusedEventIds, ['g3-early-root']);
+
+    // If prism:root re-signs as 2nd of 3 instead of prism:co2, refusedPrior drops prism:root and alert clears!
+    const stT3_Resigned = foldStewardship(
+      [
+        ...t3Base,
+        e('g3-v1', 'prism:co1', 12, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+        e('g3-v2-root', 'prism:root', 13, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+      ],
+      ROOT,
+    );
+    assert.deepEqual(stT3_Resigned.reviewAlerts, []);
+
+    // 3 of 3 valid: clean admission clears reviewAlerts completely.
+    const stT3_3 = foldStewardship(
+      [
+        ...t3Base,
+        e('g3-v1', 'prism:co1', 12, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+        e('g3-v2', 'prism:co2', 13, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+        e('g3-v3', 'prism:co3', 14, { schema: STEWARD_GRANT_SCHEMA, enrollment: 'enr-t3', actions: ['curate'] }),
+      ],
+      ROOT,
+    );
+    assert.deepEqual(stT3_3.reviewAlerts, []);
+    const g3 = stT3_3.grants.find((g) => g.enrollment === 'enr-t3')!;
+    assert.deepEqual(g3.approvalEventIds, ['g3-v1', 'g3-v2', 'g3-v3']);
   });
 
   it('sp-steward-enrollment-controls-v1 native cases: other-human enrollment refusal, cross-context maintainer refusal, redelivery idempotence, and reload reconstruction', () => {
@@ -751,6 +848,45 @@ describe('proposal governance custody gap (commissioning case evt-a8eb926a142d)'
     assert.equal(pSupplied!.status, 'signed');
     assert.deepEqual(pSupplied!.signedBy, ['prism:root']);
     assert.equal(proposalGovernanceGap(pSupplied!, combined, stSupplied), null);
+  });
+
+  it('returns null on valid partial quorum (threshold=2, 1/2 valid) and surfaces an ineffective 2nd signature with missingThreshold=false', () => {
+    const base = [
+      ev('b', 'prism:root', 1, { schema: STEWARD_BOOTSTRAP_SCHEMA, contexts: ['releases'] }),
+      ev('t', 'prism:root', 2, { schema: STEWARD_THRESHOLD_SCHEMA, context: 'releases', threshold: 2 }),
+      ev('p', 'prism:refiner', 3, { schema: SPACE_PROPOSAL_SCHEMA, proposalId: 'sp-q2', context: 'releases', refiners: ['prism:refiner'], digest: 'dig-q2', title: 'Q2', summary: 'S', body: {} }),
+      ev('a', 'prism:refiner', 4, { schema: SPACE_AGREEMENT_SCHEMA, proposalId: 'sp-q2', revisionDigest: 'dig-q2' }),
+      ev('m', 'prism:refiner', 5, { schema: SPACE_PROMOTION_SCHEMA, proposalId: 'sp-q2', revisionDigest: 'dig-q2' }),
+      ev('sig-valid', 'prism:root', 6, { schema: SPACE_STEWARD_SIGNATURE_SCHEMA, proposalId: 'sp-q2', revisionDigest: 'dig-q2' }),
+    ];
+
+    // Valid partial quorum (1 of 2): grant & threshold both exist, sig-valid is effective -> gap MUST be null.
+    const stPartial = foldStewardship(base, ROOT);
+    const [pPartial] = foldSpaceProposals(base, {
+      stewardsOf: (ctx, at) => stewardsOf(stPartial.grants, ctx, at),
+      threshold: (ctx) => stPartial.thresholds[ctx],
+    });
+    assert.equal(pPartial!.status, 'promoted');
+    assert.deepEqual(pPartial!.signedBy, ['prism:root']);
+    assert.equal(proposalGovernanceGap(pPartial!, base, stPartial), null);
+
+    // Add an ungranted 2nd signature (prism:outsider): gap MUST surface only sig-ungranted with missingThreshold=false.
+    const withUngranted = [
+      ...base,
+      ev('sig-ungranted', 'prism:outsider', 7, { schema: SPACE_STEWARD_SIGNATURE_SCHEMA, proposalId: 'sp-q2', revisionDigest: 'dig-q2' }),
+    ];
+    const stUngranted = foldStewardship(withUngranted, ROOT);
+    const [pUngranted] = foldSpaceProposals(withUngranted, {
+      stewardsOf: (ctx, at) => stewardsOf(stUngranted.grants, ctx, at),
+      threshold: (ctx) => stUngranted.thresholds[ctx],
+    });
+    assert.equal(pUngranted!.status, 'promoted');
+    const gap = proposalGovernanceGap(pUngranted!, withUngranted, stUngranted);
+    assert.ok(gap);
+    assert.equal(gap!.missingGrant, false);
+    assert.equal(gap!.missingThreshold, false);
+    assert.deepEqual(gap!.receivedSignatures.map((s) => s.eventId), ['sig-ungranted']);
+    assert.match(gap!.summary, /not yet an effective decision/);
   });
 });
 
