@@ -42,6 +42,7 @@ import type {
   StudioCitation,
 } from '../src/engine/studioGeneratorCatalog';
 import { StudioApiStore } from './studioApiStore';
+import { createVerdantChatRelay } from './verdantChatRelay';
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
@@ -427,11 +428,18 @@ export async function startVerdantHost(options: VerdantHostOptions = {}): Promis
     }
   };
 
+  const chatRelay = createVerdantChatRelay({ dataDir: join(dataDir, 'chat-relay') });
+
   const server = createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const rawUrl = req.url ?? '/';
     const url = new URL(rawUrl, `http://${host}:${port || 80}`);
     const pathname = decodeURIComponent(url.pathname);
+
+    if (pathname.startsWith('/_verdant/chat')) {
+      const handled = await chatRelay.handleRequest(req, res);
+      if (handled) return;
+    }
 
     // 1. Health endpoint
     if (pathname === '/_verdant/health' && method === 'GET') {
@@ -997,6 +1005,7 @@ export async function startVerdantHost(options: VerdantHostOptions = {}): Promis
     server,
     close: () =>
       new Promise<void>((resolveClose, rejectClose) => {
+        chatRelay.close();
         clearInterval(sseKeepalive);
         for (const client of Array.from(sseClients)) {
           try {

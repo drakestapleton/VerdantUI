@@ -28,14 +28,18 @@ import {
   bootBrowserRootIdentity,
   Refusal as IdentityRefusal,
   type BootedRootIdentity,
+  type LegacyStorageLike,
+  type RootCustodyStore,
 } from './verdantRootIdentity';
 import {
+  CONTACT_ACCEPT_SCHEMA,
   ENCRYPTED_CHAT_SCHEMA,
   SUBSTRATE_PROFILE_SCHEMA,
   loadEncryptedChatArchive,
   openChatPayload,
   saveEncryptedChatArchive,
   sealChatPayload,
+  type ContactAcceptPayload,
   type SealedChatEnvelopePayload,
   type SubstrateProfileRecord,
 } from './verdantEncryptedChat';
@@ -117,6 +121,8 @@ export interface StitchRelayPayload {
     readonly publicKeyJwk?: JsonWebKey;
   };
   readonly profile?: SubstrateProfileRecord;
+  readonly contactAccept?: ContactAcceptPayload;
+  readonly participantProfiles?: readonly SubstrateProfileRecord[];
   readonly sealedChat?: SealedChatEnvelopePayload;
   readonly thread?: StitchThread;
   readonly event?: StitchThreadEvent;
@@ -135,7 +141,9 @@ export interface StitchSyncSnapshot {
   readonly identityRefusal: string | null;
   readonly localIpnsName: string | null;
   readonly ipnsConnected: boolean;
+  readonly hostChatConnected: boolean;
   readonly ipnsPeerMailboxes: readonly string[];
+  readonly followedContactMailboxes: readonly string[];
   readonly peers: readonly {
     readonly prismId: string;
     readonly role: string;
@@ -355,11 +363,25 @@ export function threadRecordRefusal(
     : `refused ERR_SPOOFED_THREAD_MEMBERSHIP: ${envelopeSender} is not a participant of ${incoming.id}`;
 }
 
+export interface VerdantStitchSyncClientOptions {
+  readonly custody?: RootCustodyStore;
+  readonly legacy?: LegacyStorageLike;
+  readonly fetchImpl?: typeof fetch;
+  readonly ipnsRoutingUrl?: string;
+  readonly readGateways?: readonly { readonly url: string; readonly kind?: 'delegated-routing' | 'trustless-gateway' }[];
+  readonly disableArchive?: boolean;
+}
+
 export class VerdantStitchSyncClient {
+  private readonly options: VerdantStitchSyncClientOptions;
   private listeners = new Set<() => void>();
   private kernelSignalListeners = new Set<(sig: StitchKernelSignal) => void>();
+  private contactAcceptListeners = new Set<(profile: SubstrateProfileRecord, inviteId: string) => void>();
   private es: EventSource | null = null;
   private openEs: EventSource | null = null;
+  private hostChatEs: EventSource | null = null;
+  private hostChatReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerBroadcast: BroadcastChannel | null = null;
   private ipnsMailbox: VerdantIpnsMailboxClient | null = null;
   private ipnsPollTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -368,12 +390,19 @@ export class VerdantStitchSyncClient {
   private lastNtfyId: string | null = null;
   private lastOpenMailboxSeq = 0;
   private openMailboxSeenNonces = new Set<string>();
+  private hostChatBaseUrl = '';
+  private hostChatAvailable = false;
+  private hostChatChecked = false;
+  private lastHostChatSeq = 0;
+  private hostChatSeenNonces = new Set<string>();
   private lastSseActivityMs = 0;
   private activeConfig: StitchStreamConfig | null = null;
   private activeIdentity: PrismInstanceIdentity | null = null;
   private lifecycleBound = false;
   private identity: PrismInstanceIdentity | null = null;
   private bootedRoot: BootedRootIdentity | null = null;
+  private followedContactMailboxes = new Set<string>();
+  private issuedInviteIds = new Set<string>();
   private peersMap = new Map<
     string,
     { prismId: string; role: string; label: string; hpkePublicKey?: string }
@@ -390,6 +419,41 @@ export class VerdantStitchSyncClient {
   private ingestQueue: Promise<void> = Promise.resolve();
   private started = false;
 
+  constructor(options: VerdantStitchSyncClientOptions = {}) {
+    this.options = options;
+  }
+
+  private getFetch(): typeof fetch {
+    return this.options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private ensureIpnsClient(routingUrl?: string): VerdantIpnsMailboxClient {
+    const resolvedRouting = routingUrl || this.options.ipnsRoutingUrl || this.activeConfig?.ipnsRoutingUrl || DEFAULT_IPNS_ROUTING_URL;
+    const readGateways = this.options.readGateways ?? getDiscoveryIpnsGateways();
+    if (!this.ipnsMailbox) {
+      this.ipnsMailbox = new VerdantIpnsMailboxClient({
+        routingUrl: resolvedRouting,
+        readGateways,
+        fetchImpl: this.options.fetchImpl,
+        ...(this.bootedRoot
+          ? {
+              initialState: {
+                schema: 'verdant/ipns-mailbox-state/1',
+                keypair: this.bootedRoot.mailboxKeypair,
+                sequence: this.bootedRoot.mailboxSequence,
+                ...(this.bootedRoot.mailboxLastEnvelopeJson ? { lastEnvelopeJson: this.bootedRoot.mailboxLastEnvelopeJson } : {}),
+                ...(this.bootedRoot.mailboxLastEnvelopeId ? { lastEnvelopeId: this.bootedRoot.mailboxLastEnvelopeId } : {}),
+                ...(this.bootedRoot.mailboxLastEnvelopeDigest ? { lastEnvelopeDigest: this.bootedRoot.mailboxLastEnvelopeDigest } : {}),
+              },
+            }
+          : {}),
+      });
+    } else if (!this.options.readGateways && typeof this.ipnsMailbox.setReadGateways === 'function') {
+      this.ipnsMailbox.setReadGateways(readGateways);
+    }
+    return this.ipnsMailbox;
+  }
+
   private snapshot: StitchSyncSnapshot = {
     connected: false,
     connecting: false,
@@ -399,7 +463,9 @@ export class VerdantStitchSyncClient {
     identityRefusal: null,
     localIpnsName: null,
     ipnsConnected: false,
+    hostChatConnected: false,
     ipnsPeerMailboxes: [],
+    followedContactMailboxes: [],
     peers: [],
     peerProfiles: {},
     threads: [],
@@ -426,6 +492,19 @@ export class VerdantStitchSyncClient {
       this.kernelSignalListeners.delete(listener);
     };
   };
+
+  onContactAccepted = (
+    listener: (profile: SubstrateProfileRecord, inviteId: string) => void,
+  ): (() => void) => {
+    this.contactAcceptListeners.add(listener);
+    return () => {
+      this.contactAcceptListeners.delete(listener);
+    };
+  };
+
+  isHostChatAvailable(): boolean {
+    return this.hostChatAvailable;
+  }
 
   async sendKernelSignal(params: {
     readonly to?: string;
@@ -472,6 +551,7 @@ export class VerdantStitchSyncClient {
     this.snapshot = {
       ...this.snapshot,
       ...patch,
+      followedContactMailboxes: Array.from(this.followedContactMailboxes),
       peers: Array.from(this.peersMap.values()),
       peerProfiles: peerProfilesObj,
       threads: Array.from(this.threadsMap.values()).sort((a, b) =>
@@ -505,6 +585,7 @@ export class VerdantStitchSyncClient {
   }
 
   private async persistEncryptedArchive(): Promise<void> {
+    if (this.options.disableArchive) return;
     const hpkePub = this.bootedRoot?.keys.hpke?.x;
     if (!hpkePub) return;
     try {
@@ -516,7 +597,14 @@ export class VerdantStitchSyncClient {
       const peerProfiles = Array.from(this.peerProfilesMap.values());
       await saveEncryptedChatArchive(
         'stitch-history-v1',
-        { threads, eventsByThread, peerProfiles, savedAt: new Date().toISOString() },
+        {
+          threads,
+          eventsByThread,
+          peerProfiles,
+          followedContactMailboxes: Array.from(this.followedContactMailboxes),
+          issuedInviteIds: Array.from(this.issuedInviteIds),
+          savedAt: new Date().toISOString(),
+        },
         hpkePub,
       );
     } catch {
@@ -525,17 +613,35 @@ export class VerdantStitchSyncClient {
   }
 
   private async restoreEncryptedArchive(): Promise<void> {
+    if (this.options.disableArchive) return;
     if (this.archiveLoaded || !this.bootedRoot?.keys.hpke?.d) return;
     this.archiveLoaded = true;
     const archived = await loadEncryptedChatArchive<{
       threads?: StitchThread[];
       eventsByThread?: Record<string, StitchThreadEvent[]>;
       peerProfiles?: SubstrateProfileRecord[];
+      followedContactMailboxes?: string[];
+      issuedInviteIds?: string[];
     }>('stitch-history-v1', this.bootedRoot.keys.hpke);
     if (!archived) return;
     let changed = false;
+    for (const mb of archived.followedContactMailboxes ?? []) {
+      if (typeof mb === 'string' && mb.startsWith('k51') && !this.followedContactMailboxes.has(mb)) {
+        this.followedContactMailboxes.add(mb);
+        changed = true;
+      }
+    }
+    for (const inv of archived.issuedInviteIds ?? []) {
+      if (typeof inv === 'string' && inv.trim()) {
+        this.issuedInviteIds.add(inv.trim());
+      }
+    }
     for (const prof of archived.peerProfiles ?? []) {
       if (prof?.prismId && prof.hpkePublicKey && !this.peerProfilesMap.has(prof.prismId)) {
+        const thumb = p256KeyThumbprint(prof.publicKeyJwk);
+        if (thumb && !this.pinnedKeys.has(prof.prismId)) {
+          this.pinnedKeys.set(prof.prismId, thumb);
+        }
         this.peerProfilesMap.set(prof.prismId, prof);
         void this.retryHeldThreadPayloads();
         this.peersMap.set(prof.prismId, {
@@ -573,10 +679,17 @@ export class VerdantStitchSyncClient {
     try {
       const booted = await bootBrowserRootIdentity({
         slug,
-        routingUrl: this.activeConfig?.ipnsRoutingUrl || DEFAULT_IPNS_ROUTING_URL,
+        routingUrl: this.options.ipnsRoutingUrl || this.activeConfig?.ipnsRoutingUrl || DEFAULT_IPNS_ROUTING_URL,
+        ...(this.options.custody ? { custody: this.options.custody, bypassCache: true } : {}),
+        ...(this.options.legacy ? { legacy: this.options.legacy, bypassCache: true } : {}),
+        ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
       });
       this.bootedRoot = booted;
       this.identity = booted.instanceIdentity;
+      const localThumb = p256KeyThumbprint(booted.instanceIdentity.publicKeyJwk);
+      if (localThumb) {
+        this.pinnedKeys.set(booted.prismId, localThumb);
+      }
       await this.restoreEncryptedArchive();
       if (
         this.snapshot.localPrismId !== booted.prismId ||
@@ -599,25 +712,37 @@ export class VerdantStitchSyncClient {
     }
   }
 
-  /**
-   * Publishes this browser profile's signed `verdant/substrate-profile/1` (public Prism ID +
-   * HKDF-derived HPKE X25519 key — zero plaintext chat, zero push secrets) to its IPNS mailbox.
-   */
-  async publishOwnProfile(opts?: { readonly unlinkPrev?: boolean }): Promise<boolean> {
-    const id = await this.ensureIdentity();
+  async getOwnPublicProfileMeta(labelOverride?: string): Promise<{
+    readonly identity: PrismInstanceIdentity;
+    readonly prismId: string;
+    readonly publicKeyJwk: JsonWebKey;
+    readonly hpkePublicKey: string;
+    readonly ipnsMailbox: string;
+    readonly label?: string;
+  }> {
+    const cleanLabel = labelOverride?.trim() || this.activeConfig?.handle?.trim() || undefined;
+    const identity = await this.ensureIdentity(cleanLabel || 'owner');
+    const root = this.bootedRoot!;
+    return {
+      identity,
+      prismId: root.prismId,
+      publicKeyJwk: identity.publicKeyJwk,
+      hpkePublicKey: root.keys.hpke?.x ?? '',
+      ipnsMailbox: root.mailboxKeypair.ipnsName,
+      ...(cleanLabel ? { label: cleanLabel } : {}),
+    };
+  }
+
+  private buildOwnSubstrateProfile(labelOverride?: string): SubstrateProfileRecord | null {
+    const id = this.identity;
     const root = this.bootedRoot;
-    if (!root?.keys.hpke?.x) return false;
-    if (!this.ipnsMailbox) {
-      this.ipnsMailbox = new VerdantIpnsMailboxClient({
-        routingUrl: this.activeConfig?.ipnsRoutingUrl || DEFAULT_IPNS_ROUTING_URL,
-        readGateways: getDiscoveryIpnsGateways(),
-      });
-    }
-    const profile: SubstrateProfileRecord = {
+    if (!id || !root?.keys.hpke?.x) return null;
+    const label = labelOverride?.trim() || this.activeConfig?.handle?.trim() || undefined;
+    return {
       schema: SUBSTRATE_PROFILE_SCHEMA,
       prismId: root.prismId,
       peerId: id.serviceInstanceId,
-      ...(this.activeConfig?.handle ? { label: this.activeConfig.handle } : {}),
+      ...(label ? { label } : {}),
       kind: 'human',
       substrates: ['web-push', 'ipns-v2'],
       transports: ['https-443'],
@@ -627,9 +752,175 @@ export class VerdantStitchSyncClient {
       publicKeyJwk: id.publicKeyJwk,
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  registerIssuedInviteId(inviteId: string): void {
+    const clean = inviteId.trim();
+    if (!clean) return;
+    this.issuedInviteIds.add(clean);
+    void this.persistEncryptedArchive();
+  }
+
+  /**
+   * Registers a verified peer contact (from a signed JSContact invite card or verified
+   * `verdant/contact-accept/1` handshake), pins their P-256 key, stores their HPKE public key
+   * and IPNS mailbox, adds their mailbox to `followedContactMailboxes`, and optionally sends
+   * our own HPKE-sealed `verdant/contact-accept/1` back for 1-link mutual onboarding.
+   */
+  async registerContactPeer(params: {
+    readonly prismId: string;
+    readonly label?: string;
+    readonly kind?: 'human' | 'agent';
+    readonly publicKeyJwk?: JsonWebKey;
+    readonly hpkePublicKey?: string;
+    readonly ipnsMailbox?: string;
+    readonly inResponseToInviteId?: string;
+    readonly localLabel?: string;
+  }): Promise<{ readonly accepted: boolean; readonly reason?: string }> {
+    if (!params.prismId.startsWith('prism:')) {
+      return { accepted: false, reason: 'refused: invalid peer prismId' };
+    }
+    const thumb = p256KeyThumbprint(params.publicKeyJwk);
+    const existingPin = this.pinnedKeys.get(params.prismId);
+    if (existingPin && thumb && existingPin !== thumb) {
+      const reason = `refused: contact key mismatch for ${params.prismId}`;
+      this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+      return { accepted: false, reason };
+    }
+    if (thumb && !existingPin) {
+      this.pinnedKeys.set(params.prismId, thumb);
+    }
+
+    const prev = this.peerProfilesMap.get(params.prismId);
+    const nextHpke = params.hpkePublicKey?.trim() || prev?.hpkePublicKey || '';
+    const nextMailbox =
+      params.ipnsMailbox && /^k51[a-z0-9]{20,124}$/.test(params.ipnsMailbox.trim())
+        ? params.ipnsMailbox.trim()
+        : prev?.ipnsMailbox;
+
+    if (nextHpke || nextMailbox || params.publicKeyJwk) {
+      const profile: SubstrateProfileRecord = {
+        schema: SUBSTRATE_PROFILE_SCHEMA,
+        prismId: params.prismId,
+        ...(params.label?.trim()
+          ? { label: params.label.trim() }
+          : prev?.label
+            ? { label: prev.label }
+            : {}),
+        kind: params.kind ?? prev?.kind ?? 'human',
+        hpkePublicKey: nextHpke,
+        ...(nextMailbox ? { ipnsMailbox: nextMailbox } : {}),
+        ...(params.publicKeyJwk ? { publicKeyJwk: params.publicKeyJwk } : prev?.publicKeyJwk ? { publicKeyJwk: prev.publicKeyJwk } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      this.peerProfilesMap.set(params.prismId, profile);
+    }
+
+    this.peersMap.set(params.prismId, {
+      prismId: params.prismId,
+      role: params.kind ?? 'human',
+      label: params.label?.trim() || prev?.label || params.prismId,
+      ...(nextHpke ? { hpkePublicKey: nextHpke } : {}),
+    });
+
+    if (nextMailbox) {
+      this.followedContactMailboxes.add(nextMailbox);
+    }
+    this.emit();
+    void this.persistEncryptedArchive();
+    void this.retryHeldThreadPayloads();
+
+    if (params.inResponseToInviteId && nextHpke) {
+      await this.sendContactAcceptHandshake({
+        inviterPrismId: params.prismId,
+        inviterHpkePublicKey: nextHpke,
+        inResponseToInviteId: params.inResponseToInviteId,
+        localLabel: params.localLabel,
+      });
+    }
+
+    if (nextMailbox) {
+      void this.pollIpnsMailboxesNow().catch(() => {});
+    }
+    return { accepted: true };
+  }
+
+  private async sendContactAcceptHandshake(params: {
+    readonly inviterPrismId: string;
+    readonly inviterHpkePublicKey: string;
+    readonly inResponseToInviteId: string;
+    readonly localLabel?: string;
+  }): Promise<void> {
+    const id = await this.ensureIdentity(params.localLabel || this.activeConfig?.handle || 'owner');
+    const ownProfile = this.buildOwnSubstrateProfile(params.localLabel);
+    if (!ownProfile || !this.bootedRoot?.keys.hpke?.x) return;
+
+    const contactAccept: ContactAcceptPayload = {
+      type: CONTACT_ACCEPT_SCHEMA,
+      inResponseToInviteId: params.inResponseToInviteId,
+      profile: ownProfile,
+    };
+    const sealed = await sealChatPayload({
+      threadId: `contact-accept:${params.inResponseToInviteId}`,
+      senderPrismId: id.prismId,
+      innerPayload: { type: CONTACT_ACCEPT_SCHEMA, contactAccept },
+      recipientHpkeKeys: {
+        [params.inviterPrismId]: params.inviterHpkePublicKey,
+        [id.prismId]: this.bootedRoot.keys.hpke.x,
+      },
+    });
+    const wirePayload: StitchRelayPayload = {
+      type: ENCRYPTED_CHAT_SCHEMA,
+      sealedChat: sealed,
+    };
+
+    const envelope = await createSignedEnvelopeV2(id, {
+      destinationKeyId: params.inviterPrismId,
+      payloadKind: 'mls-ciphertext',
+      deliveryClass: 'persistent',
+      payload: { relayPayload: wirePayload },
+    });
+
+    this.broadcastPeerEnvelope(envelope);
+
+    if (this.hostChatAvailable) {
+      await this.postHostChatEnvelope(envelope).catch(() => {});
+    }
+
+    // Also publish our signed public profile to our own IPNS mailbox for serverless cross-network peers
+    void this.publishOwnProfile({ label: params.localLabel }).catch(() => {});
+  }
+
+  /**
+   * Publishes this browser profile's signed `verdant/substrate-profile/1` (public Prism ID +
+   * HKDF-derived HPKE X25519 key — zero plaintext chat, zero push secrets) to its IPNS mailbox
+   * and (when available) the local ciphertext-only host chat relay.
+   */
+  async publishOwnProfile(opts?: { readonly unlinkPrev?: boolean; readonly label?: string }): Promise<boolean> {
+    const id = await this.ensureIdentity(opts?.label || this.activeConfig?.handle || 'owner');
+    const profile = this.buildOwnSubstrateProfile(opts?.label);
+    if (!profile) return false;
+
+    let ok = false;
+    if (this.hostChatAvailable) {
+      try {
+        const env = await createSignedEnvelopeV2(id, {
+          destinationKeyId: id.prismId,
+          payloadKind: 'catalog-pin',
+          deliveryClass: 'persistent',
+          payload: { relayPayload: { type: SUBSTRATE_PROFILE_SCHEMA, profile } },
+        });
+        const posted = await this.postHostChatEnvelope(env);
+        if (posted.ok) ok = true;
+      } catch {
+        // Non-fatal
+      }
+    }
+
     try {
-      await this.ipnsMailbox.publishEnvelope(id, {
-        destinationKeyId: root.prismId,
+      const mailbox = this.ensureIpnsClient();
+      await mailbox.publishEnvelope(id, {
+        destinationKeyId: id.prismId,
         payloadKind: 'catalog-pin',
         unlinkPrev: opts?.unlinkPrev,
         payload: {
@@ -640,20 +931,19 @@ export class VerdantStitchSyncClient {
         },
       });
       this.profilePublished = true;
-      return true;
+      ok = true;
+      if (!this.snapshot.ipnsConnected) {
+        this.emit({ ipnsConnected: true });
+      }
     } catch {
-      return false;
+      // Offline tolerance
     }
+    return ok;
   }
 
   async ensureLocalIpnsName(routingUrl = DEFAULT_IPNS_ROUTING_URL): Promise<string> {
-    if (!this.ipnsMailbox) {
-      this.ipnsMailbox = new VerdantIpnsMailboxClient({
-        routingUrl,
-        readGateways: getDiscoveryIpnsGateways(),
-      });
-    }
-    const st = await this.ipnsMailbox.ensureMailboxState();
+    const mailbox = this.ensureIpnsClient(routingUrl);
+    const st = await mailbox.ensureMailboxState();
     if (this.snapshot.localIpnsName !== st.keypair.ipnsName) {
       this.emit({ localIpnsName: st.keypair.ipnsName });
     }
@@ -668,21 +958,142 @@ export class VerdantStitchSyncClient {
     void this.pollIpnsMailboxesNow();
   }
 
-  async pollIpnsMailboxesNow(): Promise<number> {
-    const routingUrl = this.activeConfig?.ipnsRoutingUrl || DEFAULT_IPNS_ROUTING_URL;
-    const readGateways = getDiscoveryIpnsGateways();
-    if (!this.ipnsMailbox) {
-      this.ipnsMailbox = new VerdantIpnsMailboxClient({ routingUrl, readGateways });
-    } else {
-      this.ipnsMailbox.setReadGateways(readGateways);
+  private async ingestParticipantProfiles(profiles: readonly SubstrateProfileRecord[] | undefined): Promise<void> {
+    if (!Array.isArray(profiles) || profiles.length === 0) return;
+    const myIds = new Set(this.bootedRoot?.linked ?? (this.identity ? [this.identity.prismId] : []));
+    for (const prof of profiles) {
+      if (!prof?.prismId || !prof.prismId.startsWith('prism:') || myIds.has(prof.prismId)) continue;
+      if (!prof.hpkePublicKey) continue;
+      const thumb = p256KeyThumbprint(prof.publicKeyJwk);
+      const existingPin = this.pinnedKeys.get(prof.prismId);
+      if (existingPin && thumb && existingPin !== thumb) continue;
+      if (thumb && !existingPin) this.pinnedKeys.set(prof.prismId, thumb);
+      const prev = this.peerProfilesMap.get(prof.prismId);
+      if (!prev || !prev.hpkePublicKey || prof.updatedAt >= prev.updatedAt) {
+        this.peerProfilesMap.set(prof.prismId, prof);
+        this.peersMap.set(prof.prismId, {
+          prismId: prof.prismId,
+          role: prof.kind ?? 'human',
+          label: prof.label || prev?.label || prof.prismId,
+          hpkePublicKey: prof.hpkePublicKey,
+        });
+      }
     }
+  }
+
+  private async handleContactAcceptPayload(
+    envelope: VerdantEnvelopeV2,
+    accept: ContactAcceptPayload,
+  ): Promise<boolean> {
+    if (
+      !accept ||
+      accept.type !== CONTACT_ACCEPT_SCHEMA ||
+      !accept.profile?.prismId ||
+      !accept.inResponseToInviteId
+    ) {
+      return false;
+    }
+    if (envelope.senderPrismId !== accept.profile.prismId) {
+      const reason = `refused: contact-accept sender mismatch (${envelope.senderPrismId} != ${accept.profile.prismId})`;
+      this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+      return false;
+    }
+    if (!this.issuedInviteIds.has(accept.inResponseToInviteId)) {
+      const reason = `refused: unissued contact invite ${accept.inResponseToInviteId}`;
+      this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+      return false;
+    }
+    const reg = await this.registerContactPeer({
+      prismId: accept.profile.prismId,
+      label: accept.profile.label,
+      kind: accept.profile.kind ?? 'human',
+      publicKeyJwk: accept.profile.publicKeyJwk ?? envelope.publicKeyJwk,
+      hpkePublicKey: accept.profile.hpkePublicKey,
+      ipnsMailbox: accept.profile.ipnsMailbox,
+    });
+    if (!reg.accepted) return false;
+    for (const listener of this.contactAcceptListeners) {
+      try {
+        listener(accept.profile, accept.inResponseToInviteId);
+      } catch {
+        // Ignore listener error
+      }
+    }
+    return true;
+  }
+
+  private async unwrapAndIngestEnvelopePayload(
+    envelope: VerdantEnvelopeV2,
+    rp: StitchRelayPayload,
+    deferredEvents?: Array<{ readonly envelope: VerdantEnvelopeV2; readonly payload: StitchRelayPayload }>,
+  ): Promise<boolean> {
+    if (rp.type === ENCRYPTED_CHAT_SCHEMA || rp.sealedChat?.schema === ENCRYPTED_CHAT_SCHEMA) {
+      const sealed = (rp.sealedChat ?? rp) as SealedChatEnvelopePayload;
+      const hpkeJwk = this.bootedRoot?.keys.hpke;
+      const myIds = this.bootedRoot?.linked ?? (this.identity ? [this.identity.prismId] : []);
+      if (hpkeJwk?.d && myIds.length > 0) {
+        try {
+          const opened = await openChatPayload<StitchRelayPayload>({
+            sealed,
+            recipientPrismIds: myIds,
+            hpkePrivateJwk: hpkeJwk,
+          });
+          if (opened && typeof opened === 'object') {
+            return await this.unwrapAndIngestEnvelopePayload(envelope, opened, deferredEvents);
+          }
+        } catch {
+          // Ciphertext not addressed to us or tampered
+        }
+      }
+      return false;
+    }
+    if (rp.type === CONTACT_ACCEPT_SCHEMA && rp.contactAccept) {
+      return await this.handleContactAcceptPayload(envelope, rp.contactAccept);
+    }
+    if (rp.type === SUBSTRATE_PROFILE_SCHEMA && rp.profile?.prismId) {
+      if (envelope.senderPrismId === rp.profile.prismId) {
+        const res = await this.ingestRelayMessage(rp);
+        return res.accepted;
+      }
+      return false;
+    }
+    if (rp.type === 'verdant/thread-event/1' && rp.event?.threadId) {
+      if (deferredEvents) {
+        deferredEvents.push({ envelope, payload: rp });
+        return false;
+      }
+      const res = await this.ingestRelayMessage(rp);
+      if (res.accepted) void this.persistEncryptedArchive();
+      return res.accepted;
+    }
+    if ((rp.type === 'verdant/thread-created/1' || rp.type === 'verdant/thread-updated/1') && rp.thread?.id) {
+      const reason = threadRecordRefusal(this.threadsMap.get(rp.thread.id), rp.thread, envelope.senderPrismId);
+      if (reason) {
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+        return false;
+      }
+      await this.ingestParticipantProfiles(rp.participantProfiles);
+      const res = await this.ingestRelayMessage(rp);
+      if (res.accepted) void this.persistEncryptedArchive();
+      return res.accepted;
+    }
+    const res = await this.ingestRelayMessage(rp);
+    return res.accepted;
+  }
+
+  async pollIpnsMailboxesNow(): Promise<number> {
+    const mailbox = this.ensureIpnsClient();
     // A browser follows only mailboxes it was given (an invite or share) and the mailboxes of
     // people it already shares a thread with. No person is followed by default.
     const configuredPeers = [
-      ...new Set([...(this.activeConfig?.ipnsPeerMailboxes ?? []), ...this.memberMailboxes()]),
+      ...new Set([
+        ...(this.activeConfig?.ipnsPeerMailboxes ?? []),
+        ...this.followedContactMailboxes,
+        ...this.memberMailboxes(),
+      ]),
     ];
     // Always include our own local mailbox so the user's own sent history is recovered on refresh!
-    const selfIpns = this.ipnsMailbox.getLocalIpnsName() ?? this.snapshot.localIpnsName;
+    const selfIpns = mailbox.getLocalIpnsName() ?? this.snapshot.localIpnsName;
     const peers =
       selfIpns && !configuredPeers.includes(selfIpns)
         ? [selfIpns, ...configuredPeers]
@@ -691,7 +1102,7 @@ export class VerdantStitchSyncClient {
     let anyOk = false;
     for (const peerName of peers) {
       try {
-        const res = await this.ipnsMailbox.pollPeerMailbox(peerName);
+        const res = await mailbox.pollPeerMailbox(peerName);
         if (res.headSeq > 0) anyOk = true;
         for (const env of res.envelopes) {
           const payloadObj = env.payload as {
@@ -702,7 +1113,7 @@ export class VerdantStitchSyncClient {
             envelope: env,
             relayPayload:
               payloadObj?.relayPayload ??
-              (await this.ipnsMailbox.resolveRelayPayload<StitchRelayPayload>(env)),
+              (await mailbox.resolveRelayPayload<StitchRelayPayload>(env)),
             releasePin: payloadObj?.releasePin,
           });
         }
@@ -713,58 +1124,15 @@ export class VerdantStitchSyncClient {
 
     // Two-pass IPNS ingestion:
     //   Pass 1: decrypt sealed encrypted-chat payloads addressed to us + ingest ALL profiles,
-    //           thread-created/updated manifests, presence, space policies, and release pins FIRST!
+    //           contact-accept handshakes, thread-created/updated manifests, presence, space policies, and release pins FIRST!
     //   Pass 2: chronologically sort & verify all thread-event payloads across all mailboxes.
     const deferredEvents: Array<{ readonly envelope: VerdantEnvelopeV2; readonly payload: StitchRelayPayload }> = [];
     let ingested = 0;
 
-    const handleUnwrapped = async (envelope: VerdantEnvelopeV2, rp: StitchRelayPayload) => {
-      if (rp.type === ENCRYPTED_CHAT_SCHEMA || rp.sealedChat?.schema === ENCRYPTED_CHAT_SCHEMA) {
-        const sealed = (rp.sealedChat ?? rp) as SealedChatEnvelopePayload;
-        const hpkeJwk = this.bootedRoot?.keys.hpke;
-        const myIds = this.bootedRoot?.linked ?? (this.identity ? [this.identity.prismId] : []);
-        if (hpkeJwk?.d && myIds.length > 0) {
-          try {
-            const opened = await openChatPayload<StitchRelayPayload>({
-              sealed,
-              recipientPrismIds: myIds,
-              hpkePrivateJwk: hpkeJwk,
-            });
-            if (opened && typeof opened === 'object') {
-              await handleUnwrapped(envelope, opened);
-            }
-          } catch {
-            // Ciphertext not addressed to us or tampered
-          }
-        }
-        return;
-      }
-      if (rp.type === SUBSTRATE_PROFILE_SCHEMA && rp.profile?.prismId) {
-        // Cryptographic sender binding: profile.prismId MUST match outer signed envelope senderPrismId
-        if (envelope.senderPrismId === rp.profile.prismId) {
-          await this.ingestRelayMessage(rp);
-          ingested += 1;
-        }
-        return;
-      }
-      if (rp.type === 'verdant/thread-event/1' && rp.event?.threadId) {
-        deferredEvents.push({ envelope, payload: rp });
-        return;
-      }
-      if ((rp.type === 'verdant/thread-created/1' || rp.type === 'verdant/thread-updated/1') && rp.thread?.id) {
-        const reason = threadRecordRefusal(this.threadsMap.get(rp.thread.id), rp.thread, envelope.senderPrismId);
-        if (reason) {
-          this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
-          return;
-        }
-      }
-      await this.ingestRelayMessage(rp);
-      ingested += 1;
-    };
-
     for (const item of collected) {
       if (item.relayPayload && typeof item.relayPayload === 'object') {
-        await handleUnwrapped(item.envelope, item.relayPayload);
+        const ok = await this.unwrapAndIngestEnvelopePayload(item.envelope, item.relayPayload, deferredEvents);
+        if (ok) ingested += 1;
       }
       if (item.releasePin && typeof item.releasePin === 'object') {
         try {
@@ -878,11 +1246,179 @@ export class VerdantStitchSyncClient {
     }, 10_000);
   }
 
+  private startPeerBroadcastChannel(): void {
+    if (this.peerBroadcast || typeof BroadcastChannel === 'undefined') return;
+    try {
+      this.peerBroadcast = new BroadcastChannel('verdant-peer-chat-v1');
+      this.peerBroadcast.onmessage = (evt: MessageEvent) => {
+        const data = evt.data as { type?: string; envelope?: unknown } | null;
+        if (data?.type === 'VERDANT_PEER_ENVELOPE' && data.envelope) {
+          this.ingestQueue = this.ingestQueue
+            .then(async () => {
+              await this.ingestVerifiedEnvelopeV2(data.envelope, this.hostChatSeenNonces);
+            })
+            .catch(() => {});
+        }
+      };
+    } catch {
+      this.peerBroadcast = null;
+    }
+  }
+
+  private broadcastPeerEnvelope(envelope: VerdantEnvelopeV2): void {
+    if (!this.peerBroadcast) return;
+    try {
+      this.peerBroadcast.postMessage({ type: 'VERDANT_PEER_ENVELOPE', envelope });
+    } catch {
+      // Ignore closed channel
+    }
+  }
+
+  private async postHostChatEnvelope(
+    envelope: VerdantEnvelopeV2,
+  ): Promise<{ readonly ok: boolean; readonly err?: string }> {
+    const fetchFn = this.getFetch();
+    const res = await fetchFn(`${this.hostChatBaseUrl}/_verdant/chat/envelope`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(envelope),
+    });
+    if (res.ok) return { ok: true };
+    let detail = `Chat relay HTTP ${res.status}`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) detail = body.error;
+    } catch {
+      // Ignore non-JSON
+    }
+    return { ok: false, err: detail };
+  }
+
+  async ingestVerifiedEnvelopeV2(
+    rawEnvelope: unknown,
+    seenNonces: Set<string> = this.hostChatSeenNonces,
+  ): Promise<{ readonly accepted: boolean; readonly reason?: string }> {
+    const verdict = await verifyEnvelopeV2(rawEnvelope, { seenNonces });
+    if (!verdict.ok) {
+      const reason = `peer-chat(${verdict.code}): ${verdict.reason}`;
+      this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+      return { accepted: false, reason };
+    }
+    const relayPayload = (verdict.envelope.payload as { relayPayload?: StitchRelayPayload })
+      ?.relayPayload;
+    if (!relayPayload || typeof relayPayload !== 'object') {
+      return { accepted: false, reason: 'refused: missing relayPayload' };
+    }
+    const accepted = await this.unwrapAndIngestEnvelopePayload(verdict.envelope, relayPayload);
+    return { accepted };
+  }
+
+  async probeAndConnectHostChat(baseUrl = ''): Promise<boolean> {
+    const normalizedBase = baseUrl.replace(/\/+$/, '');
+    if (normalizedBase) {
+      this.hostChatBaseUrl = normalizedBase;
+      this.hostChatChecked = false;
+    }
+    if (this.hostChatChecked) return this.hostChatAvailable;
+    this.hostChatChecked = true;
+    if (typeof fetch === 'undefined' && !this.options.fetchImpl) return false;
+    try {
+      const res = await this.getFetch()(`${this.hostChatBaseUrl}/_verdant/chat/health`, {
+        cache: 'no-store',
+      });
+      if (!res.ok) return false;
+      const ct = res.headers.get('content-type') ?? '';
+      if (!ct.includes('application/json')) return false;
+      const body = (await res.json()) as { ok?: boolean; schema?: string };
+      if (!body.ok || body.schema !== 'verdant/chat-relay/1') return false;
+      this.hostChatAvailable = true;
+      this.emit({ hostChatConnected: true });
+      await this.ensureIdentity().catch(() => {});
+      this.openHostChatStream();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async pollHostChatNow(): Promise<number> {
+    if (!this.hostChatAvailable) return 0;
+    const id = this.identity ?? (await this.ensureIdentity().catch(() => null));
+    if (!id) return 0;
+    try {
+      const url = `${this.hostChatBaseUrl}/_verdant/chat/inbox?prismId=${encodeURIComponent(id.prismId)}&since=${this.lastHostChatSeq}`;
+      const res = await this.getFetch()(url, { cache: 'no-store' });
+      if (!res.ok) return 0;
+      const data = (await res.json()) as {
+        records?: Array<{ seq?: number; envelope?: VerdantEnvelopeV2 }>;
+      };
+      let ingested = 0;
+      for (const rec of data.records ?? []) {
+        if (typeof rec.seq === 'number' && rec.seq > this.lastHostChatSeq) {
+          this.lastHostChatSeq = rec.seq;
+        }
+        if (!rec.envelope) continue;
+        const r = await this.ingestVerifiedEnvelopeV2(rec.envelope, this.hostChatSeenNonces);
+        if (r.accepted) ingested += 1;
+      }
+      return ingested;
+    } catch {
+      return 0;
+    }
+  }
+
+  private openHostChatStream(): void {
+    if (!this.hostChatAvailable || !this.identity) return;
+    if (typeof EventSource === 'undefined') {
+      void this.pollHostChatNow();
+      return;
+    }
+    this.hostChatEs?.close();
+    const streamUrl = `${this.hostChatBaseUrl}/_verdant/chat/stream?prismId=${encodeURIComponent(this.identity.prismId)}&since=${this.lastHostChatSeq}`;
+    const es = new EventSource(streamUrl);
+    this.hostChatEs = es;
+    es.onopen = () => {
+      if (!this.snapshot.hostChatConnected) {
+        this.emit({ hostChatConnected: true });
+      }
+    };
+    es.onmessage = (evt: MessageEvent<string>) => {
+      try {
+        const rec = JSON.parse(evt.data) as { seq?: number; envelope?: VerdantEnvelopeV2 };
+        if (typeof rec.seq === 'number' && rec.seq > this.lastHostChatSeq) {
+          this.lastHostChatSeq = rec.seq;
+        }
+        if (!rec.envelope) return;
+        const env = rec.envelope;
+        this.ingestQueue = this.ingestQueue
+          .then(async () => {
+            await this.ingestVerifiedEnvelopeV2(env, this.hostChatSeenNonces);
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      if (this.hostChatEs === es) this.hostChatEs = null;
+      if (this.hostChatReconnectTimer) clearTimeout(this.hostChatReconnectTimer);
+      this.hostChatReconnectTimer = setTimeout(() => {
+        this.hostChatReconnectTimer = null;
+        if (this.hostChatAvailable) {
+          this.openHostChatStream();
+        }
+      }, 4_000);
+    };
+  }
+
   async autoRestore(): Promise<void> {
     if (this.started || typeof window === 'undefined') return;
     this.started = true;
     // Boot single durable root identity first (migrating legacy split localStorage keys cleanly)
     await this.ensureIdentity().catch(() => {});
+    this.startPeerBroadcastChannel();
+    void this.probeAndConnectHostChat();
     this.startIpnsPolling();
 
     // 1. Check URL hash params (`#sync=prism-sync-...&handle=afflom&mailbox=https://...`) for 1-click pairing
@@ -994,6 +1530,9 @@ export class VerdantStitchSyncClient {
     this.lifecycleBound = true;
     const onResume = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (this.hostChatAvailable) {
+        void this.pollHostChatNow();
+      }
       if (!this.activeConfig || !this.activeIdentity) return;
       void this.pollCatchUp();
       void this.pollIpnsMailboxesNow();
@@ -1172,32 +1711,72 @@ export class VerdantStitchSyncClient {
       }
     }
 
+    // 0. FAST PATH: Ciphertext-only host chat relay (sub-50ms) & same-origin BroadcastChannel
+    let hostRelayOk = false;
+    if (
+      wirePayloadKind === 'mls-ciphertext' &&
+      (this.hostChatAvailable || this.peerBroadcast)
+    ) {
+      const sealed = wirePayload.sealedChat;
+      const otherRecipient = sealed
+        ? Object.keys(sealed.recipients).find((pid) => pid !== id.prismId)
+        : undefined;
+      try {
+        const envelope = await createSignedEnvelopeV2(id, {
+          destinationKeyId: otherRecipient ?? id.prismId,
+          payloadKind: 'mls-ciphertext',
+          deliveryClass,
+          payload: { relayPayload: wirePayload },
+        });
+        this.broadcastPeerEnvelope(envelope);
+        if (this.hostChatAvailable) {
+          const posted = await this.postHostChatEnvelope(envelope);
+          if (posted.ok) {
+            hostRelayOk = true;
+          } else {
+            tasks.push(Promise.resolve({ ok: false, err: posted.err }));
+          }
+        }
+      } catch (e: unknown) {
+        tasks.push(
+          Promise.resolve({
+            ok: false,
+            err: e instanceof Error ? e.message : 'Host chat relay send failed',
+          }),
+        );
+      }
+    }
+
     // 1. PRIMARY: Public-IPFS IPNS V2 mailbox publish (ciphertext-only when HPKE keys are held!)
     if (
       payload.type === 'verdant/thread-event/1' ||
       payload.type === 'verdant/thread-created/1' ||
       payload.type === 'verdant/thread-updated/1'
     ) {
-      if (!this.ipnsMailbox) {
-        this.ipnsMailbox = new VerdantIpnsMailboxClient({
-          routingUrl: cfg?.ipnsRoutingUrl || DEFAULT_IPNS_ROUTING_URL,
-          readGateways: getDiscoveryIpnsGateways(),
-        });
-      }
+      const mailbox = this.ensureIpnsClient(cfg?.ipnsRoutingUrl);
       // SECURITY: Never write the private syncTopic into a public IPNS record!
       const publicDestinationId =
         (payload.type === 'verdant/thread-event/1' ? payload.event?.threadId : payload.thread?.id) ??
         'verdant-public';
-      tasks.push(
-        this.ipnsMailbox
-          .publishEnvelope(id, {
-            destinationKeyId: publicDestinationId,
-            payloadKind: wirePayloadKind,
-            payload: { relayPayload: wirePayload },
-          })
-          .then(() => ({ ok: true }))
-          .catch((e: unknown) => ({ ok: false, err: e instanceof Error ? e.message : 'IPNS publish failed' })),
-      );
+      const ipnsPromise = mailbox
+        .publishEnvelope(id, {
+          destinationKeyId: publicDestinationId,
+          payloadKind: wirePayloadKind,
+          payload: { relayPayload: wirePayload },
+        })
+        .then(() => {
+          if (!this.snapshot.ipnsConnected) {
+            this.emit({ ipnsConnected: true });
+          }
+          return { ok: true };
+        })
+        .catch((e: unknown) => ({ ok: false, err: e instanceof Error ? e.message : 'IPNS publish failed' }));
+      if (hostRelayOk) {
+        // Already delivered in real time over the ciphertext-only host relay; persist to IPNS in background
+        void ipnsPromise;
+      } else {
+        tasks.push(ipnsPromise);
+      }
     }
 
     // 2. Open-protocol peer mailbox if explicitly configured
@@ -1237,6 +1816,7 @@ export class VerdantStitchSyncClient {
       );
     }
 
+    if (hostRelayOk) return { ok: true };
     if (tasks.length === 0) return { ok: false, error: 'No transport configured.' };
     const results = await Promise.all(tasks);
     if (results.some((r) => r.ok)) return { ok: true };
@@ -1368,10 +1948,20 @@ export class VerdantStitchSyncClient {
     this.es = null;
     this.openEs?.close();
     this.openEs = null;
+    if (this.hostChatReconnectTimer) {
+      clearTimeout(this.hostChatReconnectTimer);
+      this.hostChatReconnectTimer = null;
+    }
+    this.hostChatEs?.close();
+    this.hostChatEs = null;
+    this.hostChatAvailable = false;
+    this.hostChatChecked = false;
+    this.peerBroadcast?.close();
+    this.peerBroadcast = null;
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(STORAGE_CONFIG_KEY);
     }
-    this.emit({ connected: false, connecting: false, config: null });
+    this.emit({ connected: false, connecting: false, hostChatConnected: false, config: null });
   }
 
   /** Preserves the live SSE stream across zero-reload hot-swaps so ZERO messages are dropped. */
@@ -1560,6 +2150,18 @@ export class VerdantStitchSyncClient {
     return `${window.location.origin}${window.location.pathname}#sync=${encodeURIComponent(cfg.syncTopic)}&handle=${encodeURIComponent(cfg.handle)}`;
   }
 
+  private collectParticipantProfiles(participants: readonly StitchParticipant[]): SubstrateProfileRecord[] {
+    const out: SubstrateProfileRecord[] = [];
+    const own = this.buildOwnSubstrateProfile();
+    if (own) out.push(own);
+    for (const p of participants) {
+      if (p.prismId === this.identity?.prismId || p.prismId === 'prism:verdant-assistant') continue;
+      const prof = this.peerProfilesMap.get(p.prismId);
+      if (prof?.hpkePublicKey) out.push(prof);
+    }
+    return out;
+  }
+
   async createThread(params: {
     readonly title: string;
     readonly participants: readonly StitchParticipant[];
@@ -1586,10 +2188,13 @@ export class VerdantStitchSyncClient {
       createdAt: now,
       updatedAt: now,
     };
+    const participantProfiles =
+      params.participants.length >= 3 ? this.collectParticipantProfiles(params.participants) : undefined;
     try {
       const pub = await this.publishToTransports(cfg, id, {
         type: 'verdant/thread-created/1',
         thread,
+        ...(participantProfiles && participantProfiles.length > 0 ? { participantProfiles } : {}),
       });
       if (!pub.ok) return { ok: false, error: pub.error ?? 'Thread creation failed.' };
       await this.ingestRelayMessage({ type: 'verdant/thread-created/1', thread });
@@ -1635,10 +2240,13 @@ export class VerdantStitchSyncClient {
   ): Promise<{ readonly ok: boolean; readonly error?: string }> {
     const cfg = this.snapshot.config;
     const id = await this.ensureIdentity(cfg?.handle || 'owner');
+    const participantProfiles =
+      thread.participants.length >= 3 ? this.collectParticipantProfiles(thread.participants) : undefined;
     try {
       const pub = await this.publishToTransports(cfg, id, {
         type: 'verdant/thread-updated/1',
         thread,
+        ...(participantProfiles && participantProfiles.length > 0 ? { participantProfiles } : {}),
       });
       if (!pub.ok) return { ok: false, error: pub.error ?? 'Thread update failed.' };
       await this.ingestRelayMessage({ type: 'verdant/thread-updated/1', thread });

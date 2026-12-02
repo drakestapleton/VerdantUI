@@ -41,10 +41,12 @@ export interface SignedContactInviteCard {
     readonly verdant: {
       readonly service: 'verdant';
       readonly user: string;
+      readonly ipnsMailbox?: string;
     };
   };
   readonly cryptoKeys: {
     readonly p256: JsonWebKey;
+    readonly hpke?: string;
   };
   readonly issuedAt: string;
   readonly expiresAt: string;
@@ -193,6 +195,8 @@ export async function createContactInviteCard(
     readonly kind?: 'human' | 'agent';
     readonly handle?: string;
     readonly note?: string;
+    readonly hpkePublicKey?: string;
+    readonly ipnsMailbox?: string;
     readonly ttlHours?: number;
   },
 ): Promise<SignedContactInviteCard> {
@@ -201,6 +205,8 @@ export async function createContactInviteCard(
   const randBytes = new Uint8Array(8);
   globalThis.crypto.getRandomValues(randBytes);
   const inviteId = `inv-${bytesToHex(randBytes)}`;
+  const cleanHpke = options.hpkePublicKey?.trim();
+  const cleanMailbox = options.ipnsMailbox?.trim();
   const unsigned = {
     schema: CONTACT_INVITE_SCHEMA,
     '@type': 'Card' as const,
@@ -215,10 +221,12 @@ export async function createContactInviteCard(
       verdant: {
         service: 'verdant' as const,
         user: identity.prismId,
+        ...(cleanMailbox ? { ipnsMailbox: cleanMailbox } : {}),
       },
     },
     cryptoKeys: {
       p256: identity.publicKeyJwk,
+      ...(cleanHpke ? { hpke: cleanHpke } : {}),
     },
     issuedAt: new Date(now).toISOString(),
     expiresAt: new Date(now + ttlMs).toISOString(),
@@ -259,6 +267,19 @@ export async function verifyContactInviteCard(
   if (!card.uid?.startsWith('prism:') || !card.inviteId || !card.cryptoKeys?.p256) {
     return { ok: false, reason: 'refused: contact invite missing Prism ID or public key' };
   }
+  if (
+    card.cryptoKeys.hpke !== undefined &&
+    (typeof card.cryptoKeys.hpke !== 'string' || !/^[A-Za-z0-9_-]{32,128}$/.test(card.cryptoKeys.hpke))
+  ) {
+    return { ok: false, reason: 'refused: contact invite has invalid encryption key' };
+  }
+  const ipnsMailbox = card.onlineServices?.verdant?.ipnsMailbox;
+  if (
+    ipnsMailbox !== undefined &&
+    (typeof ipnsMailbox !== 'string' || !/^k51[a-z0-9]{20,124}$/.test(ipnsMailbox))
+  ) {
+    return { ok: false, reason: 'refused: contact invite has invalid mailbox address' };
+  }
   const expMs = Date.parse(card.expiresAt);
   if (!Number.isFinite(expMs) || expMs < nowMs) {
     return { ok: false, reason: 'refused: contact invite has expired' };
@@ -292,6 +313,31 @@ export async function parseContactInviteFromHash(
       reason: `refused: malformed contact invite link (${err instanceof Error ? err.message : String(err)})`,
     };
   }
+}
+
+/**
+ * Parses a pasted contact invite link, hash fragment, or raw base64url invite token.
+ */
+export async function parseContactInviteInput(
+  raw: string,
+  nowMs = Date.now(),
+): Promise<{ readonly ok: true; readonly card: SignedContactInviteCard } | { readonly ok: false; readonly reason: string }> {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, reason: 'refused: paste a contact invite link first' };
+  }
+  const hashIdx = trimmed.indexOf('#');
+  let hashCandidate = hashIdx >= 0 ? trimmed.slice(hashIdx) : trimmed;
+  if (!hashCandidate.includes('contact-invite=')) {
+    hashCandidate = `#contact-invite=${trimmed.replace(/^#/, '')}`;
+  } else if (!hashCandidate.startsWith('#')) {
+    hashCandidate = `#${hashCandidate}`;
+  }
+  const parsed = await parseContactInviteFromHash(hashCandidate, nowMs);
+  if (!parsed) {
+    return { ok: false, reason: 'refused: link does not contain a valid contact invite' };
+  }
+  return parsed;
 }
 
 /**

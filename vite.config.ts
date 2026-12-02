@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig, type Plugin} from 'vite';
+import {createVerdantChatRelay} from './scripts/verdantChatRelay';
 
 /** BLAKE3-pinned WASM toolchain blobs copied from node_modules/prism-code (lazy-loaded in Studio only). */
 const PRISM_PINNED_BLOBS = [
@@ -93,6 +94,37 @@ function prismToolchainPlugin(rootDir: string): Plugin {
   };
 }
 
+function verdantChatRelayPlugin(): Plugin {
+  const mountRelay = (middlewares: {use: (fn: (req: any, res: any, next: () => void) => void) => void}, httpServer?: {once?: (ev: string, cb: () => void) => void} | null) => {
+    const relay = createVerdantChatRelay();
+    middlewares.use((req, res, next) => {
+      const url = typeof req.url === 'string' ? req.url : '';
+      if (!url.startsWith('/_verdant/chat')) {
+        next();
+        return;
+      }
+      void relay.handleRequest(req, res).then((handled) => {
+        if (!handled) next();
+      }).catch(() => {
+        if (!res.headersSent) {
+          res.statusCode = 500;
+          res.end('chat relay error');
+        }
+      });
+    });
+    httpServer?.once?.('close', () => relay.close());
+  };
+  return {
+    name: 'verdant-chat-relay',
+    configureServer(server) {
+      mountRelay(server.middlewares, server.httpServer);
+    },
+    configurePreviewServer(server) {
+      mountRelay(server.middlewares, server.httpServer);
+    },
+  };
+}
+
 export default defineConfig(() => {
   const prismSrc = path.resolve(import.meta.dirname, 'node_modules/prism-code/src');
   const pkgVersion = (
@@ -111,6 +143,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       prismToolchainPlugin(import.meta.dirname),
+      verdantChatRelayPlugin(),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." still resolve in production builds.
       {

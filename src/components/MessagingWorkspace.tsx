@@ -298,6 +298,11 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
   const [contactDegree, setContactDegree] = useState<ContactDegree>(1);
   const [contactHandle, setContactHandle] = useState('');
   const [expandedHelperPrismId, setExpandedHelperPrismId] = useState<string | null>(null);
+  const [displayNameDraft, setDisplayNameDraft] = useState(snap.localDisplayName);
+  const [displayNameSaved, setDisplayNameSaved] = useState(false);
+  const [invitePasteDraft, setInvitePasteDraft] = useState('');
+  const [invitePasteError, setInvitePasteError] = useState<string | null>(null);
+  const [invitePasteBusy, setInvitePasteBusy] = useState(false);
 
   const activeThread: MessagingThread | null = snap.activeThread;
   const activeEvents = snap.activeEvents;
@@ -678,6 +683,27 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
     }
   };
 
+  const handleSaveDisplayName = (e: FormEvent) => {
+    e.preventDefault();
+    store.setLocalDisplayName(displayNameDraft);
+    setDisplayNameSaved(true);
+    setTimeout(() => setDisplayNameSaved(false), 1800);
+  };
+
+  const handleInspectPastedInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!invitePasteDraft.trim() || invitePasteBusy) return;
+    setInvitePasteBusy(true);
+    setInvitePasteError(null);
+    const res = await store.inspectContactInviteInput(invitePasteDraft);
+    setInvitePasteBusy(false);
+    if (!res.ok) {
+      setInvitePasteError(res.error);
+      return;
+    }
+    setInvitePasteDraft('');
+  };
+
   const handleStartDirectMessage = (contact: MessagingContact) => {
     const existing = snap.threads.find(
       (t) =>
@@ -698,7 +724,9 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
             ...(contact.handle ? { handle: contact.handle } : {}),
           },
         ],
-        syncToStitch: snap.stitchConnected && contact.prismId !== VERDANT_LOCAL_ASSISTANT_PRISM_ID,
+        syncToStitch:
+          Boolean(contact.hasEncryptionKey || snap.stitchConnected) &&
+          contact.prismId !== VERDANT_LOCAL_ASSISTANT_PRISM_ID,
       });
     }
     onCloseContactsModal();
@@ -801,7 +829,7 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
                 {activeThread.source === 'stitch' && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
                     <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                    Live Sync
+                    {snap.hostChatConnected ? 'Encrypted · Live' : 'Encrypted'}
                   </span>
                 )}
                 {spaces.length > 0 && (
@@ -1093,9 +1121,17 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                data-testid="accept-and-message-invite-btn"
+                onClick={() => store.acceptPendingContactInvite({ startChat: true })}
+                className="rounded-lg bg-[#0F5132] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0B3D25]"
+              >
+                Add & Message
+              </button>
+              <button
+                type="button"
                 data-testid="accept-contact-invite-btn"
                 onClick={() => store.acceptPendingContactInvite()}
-                className="rounded-lg bg-[#0F5132] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#0B3D25]"
+                className="rounded-lg border border-emerald-400 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100 dark:border-emerald-700 dark:bg-[#0F141C] dark:text-emerald-200"
               >
                 Add to Address Book
               </button>
@@ -1494,15 +1530,34 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
       {activeThread && (
         <div className="shrink-0 border-t border-slate-200 bg-white px-4 py-3 sm:px-6 dark:border-slate-800 dark:bg-[#0F141C]">
           <div className="mx-auto max-w-3xl">
-            {errorBanner && (
+            {(errorBanner || snap.lastSyncError) && (
               <div className="mb-2 flex items-center justify-between rounded-lg bg-red-50 px-3 py-1.5 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-200">
-                <span>{errorBanner}</span>
+                <span>{errorBanner ?? snap.lastSyncError}</span>
                 <button
                   type="button"
-                  onClick={() => setErrorBanner(null)}
+                  onClick={() => {
+                    setErrorBanner(null);
+                    store.clearLastSyncError();
+                  }}
                   className="text-red-500 hover:underline"
                 >
                   Dismiss
+                </button>
+              </div>
+            )}
+
+            {activeThread.source === 'local' && activeThread.actorMatrix === 'H2H' && (
+              <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-1.5 text-[11px] text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+                <span>
+                  This contact hasn&apos;t connected via an invite link yet — exchange invite links in
+                  Contacts to chat live across devices.
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenContactsModal}
+                  className="shrink-0 font-semibold underline hover:no-underline"
+                >
+                  Open Contacts
                 </button>
               </div>
             )}
@@ -1773,7 +1828,10 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
                 </div>
               )}
 
-              {snap.stitchConnected && (
+              {(snap.stitchConnected ||
+                snap.contacts.some(
+                  (c) => selectedPrismIds.includes(c.prismId) && c.hasEncryptionKey,
+                )) && (
                 <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
                   <input
                     type="checkbox"
@@ -1781,7 +1839,11 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
                     onChange={(e) => setSyncNewThread(e.target.checked)}
                     className="rounded border-slate-300 text-emerald-600"
                   />
-                  <span>Sync live across your identity stream ({snap.stitchHandle})</span>
+                  <span>
+                    {snap.stitchHandle
+                      ? `Encrypt and sync live (${snap.stitchHandle})`
+                      : 'Encrypt and sync live with participants'}
+                  </span>
                 </label>
               )}
 
@@ -1832,18 +1894,150 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
               </button>
             </div>
 
-            <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-950 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-100">
-              <span>
-                Invite someone to your Address Book only — nothing is shared until you add them to a
-                thread or Space.
-              </span>
-              <button
-                type="button"
-                onClick={() => void handleCopyInvite()}
-                className="shrink-0 rounded-lg bg-[#0F5132] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#0B3D25]"
+            <div className="mt-3 space-y-2.5">
+              {/* Your Display Name & Live Status */}
+              <form
+                onSubmit={handleSaveDisplayName}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-[#141B26]"
               >
-                {copiedInvite ? 'Copied!' : 'Copy Contact Invite'}
-              </button>
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <label
+                    htmlFor="local-display-name-input"
+                    className="shrink-0 text-[11px] font-medium text-slate-600 dark:text-slate-300"
+                  >
+                    Your name
+                  </label>
+                  <input
+                    id="local-display-name-input"
+                    type="text"
+                    value={displayNameDraft}
+                    onChange={(e) => setDisplayNameDraft(e.target.value)}
+                    placeholder="Enter your display name…"
+                    className="min-w-28 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-[#0F141C] dark:text-slate-100"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  {(snap.hostChatConnected || snap.stitchConnected) && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                      Live encrypted chat ready
+                    </span>
+                  )}
+                  <button
+                    type="submit"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#0F141C] dark:text-slate-200"
+                  >
+                    {displayNameSaved ? 'Saved' : 'Save'}
+                  </button>
+                </div>
+              </form>
+
+              {/* Share & Paste Contact Invite Links */}
+              <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-100">
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    Share your invite link so someone can chat with you privately — nothing is
+                    shared until you start a thread together.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInvite()}
+                    className="shrink-0 rounded-lg bg-[#0F5132] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#0B3D25]"
+                  >
+                    {copiedInvite ? 'Copied!' : 'Copy Contact Invite'}
+                  </button>
+                </div>
+
+                <form onSubmit={(e) => void handleInspectPastedInvite(e)} className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    data-testid="paste-contact-invite-input"
+                    value={invitePasteDraft}
+                    onChange={(e) => {
+                      setInvitePasteDraft(e.target.value);
+                      if (invitePasteError) setInvitePasteError(null);
+                    }}
+                    placeholder="Paste someone's invite link…"
+                    aria-label="Paste a contact invite link"
+                    className="min-w-0 flex-1 rounded-lg border border-emerald-300/80 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder:text-slate-400 dark:border-emerald-800 dark:bg-[#0F141C] dark:text-slate-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!invitePasteDraft.trim() || invitePasteBusy}
+                    data-testid="connect-pasted-invite-btn"
+                    className="shrink-0 rounded-lg bg-[#0F5132] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#0B3D25] disabled:opacity-40"
+                  >
+                    {invitePasteBusy ? 'Checking…' : 'Connect'}
+                  </button>
+                </form>
+
+                {invitePasteError && (
+                  <p className="text-[11px] text-red-700 dark:text-red-300">{invitePasteError}</p>
+                )}
+
+                {snap.pendingContactInvite && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-white/90 px-2.5 py-2 dark:border-emerald-700 dark:bg-[#0F141C]">
+                    <span className="text-[11px] text-slate-800 dark:text-slate-100">
+                      Ready to connect with{' '}
+                      <strong className="font-semibold">{snap.pendingContactInvite.name.full}</strong>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          store.acceptPendingContactInvite({ startChat: true });
+                          onCloseContactsModal();
+                        }}
+                        className="rounded-lg bg-[#0F5132] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#0B3D25]"
+                      >
+                        Add & Message
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => store.acceptPendingContactInvite()}
+                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#141B26] dark:text-slate-200"
+                      >
+                        Add Only
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => store.dismissPendingContactInvite()}
+                        className="rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {snap.lastAcceptedContact && !snap.pendingContactInvite && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300/80 bg-white/80 px-2.5 py-1.5 text-[11px] text-emerald-950 dark:border-emerald-800 dark:bg-[#0F141C] dark:text-emerald-100">
+                    <span>
+                      {snap.lastAcceptedContact.mutualAutoSent
+                        ? `Connected with ${snap.lastAcceptedContact.name} — your encrypted handshake was sent automatically.`
+                        : `Added ${snap.lastAcceptedContact.name}. Send your invite link back so they can reply from any network.`}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {!snap.lastAcceptedContact.mutualAutoSent && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyInvite()}
+                          className="rounded-md bg-[#0F5132] px-2 py-0.5 text-[10px] font-medium text-white hover:bg-[#0B3D25]"
+                        >
+                          {copiedInvite ? 'Copied!' : 'Copy My Invite Link'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => store.clearLastAcceptedContact()}
+                        className="text-[10px] text-slate-500 hover:underline dark:text-slate-400"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="mt-3 max-h-72 space-y-2 overflow-y-auto">
@@ -1891,6 +2085,17 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
                           <span className="rounded-full bg-white px-1.5 py-0.2 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-300">
                             {isHelper ? 'Helper' : 'Human'}
                           </span>
+                          {!isHelper && (
+                            <span
+                              className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
+                                c.hasEncryptionKey
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                                  : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                              }`}
+                            >
+                              {c.hasEncryptionKey ? 'Encrypted' : 'Local only'}
+                            </span>
+                          )}
                           <span className="rounded-full bg-emerald-50 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
                             {c.degree === 2 ? '2nd-degree' : '1st-degree'}
                           </span>

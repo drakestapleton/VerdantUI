@@ -14,8 +14,15 @@ import * as PushEngine from '../generated/studio/push-engine.mjs';
 
 export const ENCRYPTED_CHAT_SCHEMA = 'verdant/encrypted-chat/1' as const;
 export const SUBSTRATE_PROFILE_SCHEMA = 'verdant/substrate-profile/1' as const;
+export const CONTACT_ACCEPT_SCHEMA = 'verdant/contact-accept/1' as const;
 export const HPKE_SUITE_ID =
   'DHKEM(X25519,HKDF-SHA256)/HKDF-SHA256/ChaCha20Poly1305' as const;
+
+export interface ContactAcceptPayload {
+  readonly type: typeof CONTACT_ACCEPT_SCHEMA;
+  readonly inResponseToInviteId: string;
+  readonly profile: SubstrateProfileRecord;
+}
 
 export interface SubstrateProfileRecord {
   readonly schema: typeof SUBSTRATE_PROFILE_SCHEMA;

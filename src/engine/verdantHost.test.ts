@@ -228,7 +228,21 @@ describe('VerdantUI local host (npm run host), PR #565 MCP relay, & mirror-only 
       });
       assert.equal(syncRefused.status, 403);
 
-      // 7. OTLP/JSONL telemetry sink carries valid newline-delimited W3C OTLP/JSON lines
+      // 7. Ciphertext-only peer chat relay is mounted and refuses unsealed plaintext
+      const chatHealth = (await (await fetch(`${running.url}_verdant/chat/health`)).json()) as {
+        ok?: boolean;
+        mode?: string;
+      };
+      assert.equal(chatHealth.ok, true);
+      assert.equal(chatHealth.mode, 'ciphertext-only');
+      const chatRefuse = await fetch(`${running.url}_verdant/chat/envelope`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'verdant/thread-event/1', body: 'plaintext' }),
+      });
+      assert.equal(chatRefuse.status, 400);
+
+      // 8. OTLP/JSONL telemetry sink carries valid newline-delimited W3C OTLP/JSON lines
       assert.equal(existsSync(running.telemetryPath), true);
       const otlpLines = readFileSync(running.telemetryPath, 'utf8').trim().split('\n');
       assert.ok(otlpLines.length >= 3);

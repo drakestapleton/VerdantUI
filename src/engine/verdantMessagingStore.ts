@@ -23,6 +23,7 @@ import {
   evaluateHelperAccess,
   generateFreshDeviceSyncTopic,
   parseContactInviteFromHash,
+  parseContactInviteInput,
   type HelperAccessDecision,
   type HelperCapability,
   type ProtectedResourceKind,
@@ -37,6 +38,7 @@ import {
   type StitchThread,
   type StitchThreadCardinality,
   type StitchThreadEvent,
+  type VerdantStitchSyncClient,
 } from './verdantStitchSync';
 import { isThreadVisibleForLinkedIds } from './verdantRootIdentity';
 
@@ -70,6 +72,9 @@ export interface MessagingContact {
   readonly tagline: string;
   readonly builtIn?: boolean;
   readonly online?: boolean;
+  readonly hasEncryptionKey?: boolean;
+  readonly ipnsMailbox?: string;
+  readonly verified?: boolean;
 }
 
 export interface MessagingParticipant {
@@ -132,6 +137,7 @@ export interface MessagingThread {
 
 export interface MessagingSnapshot {
   readonly localUser: MessagingParticipant;
+  readonly localDisplayName: string;
   readonly contacts: readonly MessagingContact[];
   readonly threads: readonly MessagingThread[];
   readonly activeThreadId: string;
@@ -140,9 +146,16 @@ export interface MessagingSnapshot {
   readonly reactionsByEventId: Readonly<Record<string, readonly ReactionSummary[]>>;
   readonly spacePolicies: Readonly<Record<string, SpaceContextPolicy>>;
   readonly stitchConnected: boolean;
+  readonly hostChatConnected: boolean;
   readonly stitchHandle: string | null;
   readonly inviteUrl: string | null;
   readonly pendingContactInvite: SignedContactInviteCard | null;
+  readonly lastAcceptedContact: {
+    readonly prismId: string;
+    readonly name: string;
+    readonly mutualAutoSent: boolean;
+  } | null;
+  readonly lastSyncError: string | null;
   readonly helperGrants: readonly SignedPermissionGrant[];
   readonly totalUnread: number;
   readonly totalPendingApprovals: number;
@@ -231,6 +244,7 @@ export const BUILTIN_CONTACTS: readonly MessagingContact[] = [
 const STORAGE_KEY = 'verdant_messaging_platform_v1';
 
 interface PersistedState {
+  readonly localDisplayName?: string;
   readonly customContacts: readonly MessagingContact[];
   readonly localThreads: readonly {
     readonly id: string;
@@ -373,15 +387,29 @@ function defaultPersistedState(localUser: MessagingParticipant): PersistedState 
 export class VerdantMessagingStore {
   private listeners = new Set<() => void>();
   private state: PersistedState;
+  private stitchClient: VerdantStitchSyncClient | null = null;
   private stitchUnsub: (() => void) | null = null;
+  private contactAcceptUnsub: (() => void) | null = null;
   private hashChangeHandler: (() => void) | null = null;
   private stitchSnap: StitchSyncSnapshot | null = null;
   private pendingContactInvite: SignedContactInviteCard | null = null;
+  private lastAcceptedContact: {
+    readonly prismId: string;
+    readonly name: string;
+    readonly mutualAutoSent: boolean;
+  } | null = null;
+  private lastSyncError: string | null = null;
   private transientAssistantDrafts = new Map<string, MessagingEvent>();
   private snapshot: MessagingSnapshot;
   private usePersistence: boolean;
 
-  constructor(options: { readonly persist?: boolean; readonly attachStitch?: boolean } = {}) {
+  constructor(
+    options: {
+      readonly persist?: boolean;
+      readonly attachStitch?: boolean;
+      readonly stitchClient?: VerdantStitchSyncClient;
+    } = {},
+  ) {
     this.usePersistence = options.persist !== false && typeof localStorage !== 'undefined';
     const initialUser: MessagingParticipant = {
       prismId: 'prism:you',
@@ -389,8 +417,11 @@ export class VerdantMessagingStore {
       kind: 'human',
     };
     this.state = this.loadPersisted(initialUser);
-    if (options.attachStitch !== false && typeof window !== 'undefined') {
-      const client = getVerdantStitchSyncClient();
+    const shouldAttach =
+      Boolean(options.stitchClient) || (options.attachStitch !== false && typeof window !== 'undefined');
+    if (shouldAttach) {
+      const client = options.stitchClient ?? getVerdantStitchSyncClient();
+      this.stitchClient = client;
       this.stitchSnap = client.getSnapshot();
       this.stitchUnsub = client.subscribe(() => {
         const prevThreads = this.stitchSnap?.threads.length ?? 0;
@@ -419,17 +450,37 @@ export class VerdantMessagingStore {
         }
         this.recompute();
       });
-      this.hashChangeHandler = () => {
+      this.contactAcceptUnsub = client.onContactAccepted((profile) => {
+        this.addContact({
+          name: profile.label || profile.prismId,
+          kind: profile.kind ?? 'human',
+          degree: 1,
+          prismId: profile.prismId,
+          hasEncryptionKey: Boolean(profile.hpkePublicKey),
+          ipnsMailbox: profile.ipnsMailbox,
+          verified: true,
+          tagline: profile.hpkePublicKey
+            ? 'Connected via your invite — encrypted chat ready.'
+            : 'Connected via your invite.',
+        });
+      });
+      if (typeof window !== 'undefined') {
+        this.hashChangeHandler = () => {
+          if (window.location.hash.includes('contact-invite=')) {
+            void this.inspectIncomingContactInviteHash(window.location.hash);
+          }
+        };
+        window.addEventListener('hashchange', this.hashChangeHandler);
         if (window.location.hash.includes('contact-invite=')) {
           void this.inspectIncomingContactInviteHash(window.location.hash);
         }
-      };
-      window.addEventListener('hashchange', this.hashChangeHandler);
-      if (window.location.hash.includes('contact-invite=')) {
-        void this.inspectIncomingContactInviteHash(window.location.hash);
       }
     }
     this.snapshot = this.buildSnapshot();
+  }
+
+  private getStitchClient(): VerdantStitchSyncClient {
+    return this.stitchClient ?? getVerdantStitchSyncClient();
   }
 
   private loadPersisted(fallbackUser: MessagingParticipant): PersistedState {
@@ -459,57 +510,109 @@ export class VerdantMessagingStore {
   private resolveLocalUser(): MessagingParticipant {
     const stitchId = this.stitchSnap?.localPrismId;
     const handle = this.stitchSnap?.config?.handle;
+    const display = this.state.localDisplayName?.trim() || handle?.trim() || '';
     return {
       prismId: stitchId || 'prism:you',
-      name: handle ? `${handle} (You)` : 'You',
+      name: display ? `${display} (You)` : 'You',
       kind: 'human',
       ...(handle ? { handle } : {}),
     };
   }
 
+  setLocalDisplayName(name: string): void {
+    const clean = name.trim().slice(0, 64);
+    this.state = {
+      ...this.state,
+      localDisplayName: clean || undefined,
+    };
+    this.savePersisted();
+    this.recompute();
+    if (this.stitchClient && clean) {
+      void this.stitchClient.publishOwnProfile({ label: clean }).catch(() => {});
+    }
+  }
+
+  clearLastAcceptedContact(): void {
+    if (!this.lastAcceptedContact) return;
+    this.lastAcceptedContact = null;
+    this.recompute();
+  }
+
+  clearLastSyncError(): void {
+    if (!this.lastSyncError) return;
+    this.lastSyncError = null;
+    this.recompute();
+  }
+
   private buildContacts(localUser: MessagingParticipant): MessagingContact[] {
     const byPrismId = new Map<string, MessagingContact>();
     const localIds = new Set([localUser.prismId, ...(this.stitchSnap?.linkedPrismIds ?? [])]);
-    const isOnline = Boolean(this.stitchSnap?.ipnsConnected || this.stitchSnap?.connected);
+    const isOnline = Boolean(
+      this.stitchSnap?.hostChatConnected ||
+        this.stitchSnap?.ipnsConnected ||
+        this.stitchSnap?.connected,
+    );
     for (const c of BUILTIN_CONTACTS) byPrismId.set(c.prismId, c);
     for (const peer of this.stitchSnap?.peers ?? []) {
       if (localIds.has(peer.prismId)) continue;
-      const hasEncryptedKey = Boolean(
-        peer.hpkePublicKey || this.stitchSnap?.peerProfiles?.[peer.prismId]?.hpkePublicKey,
-      );
+      const prof = this.stitchSnap?.peerProfiles?.[peer.prismId];
+      const hasEncryptedKey = Boolean(peer.hpkePublicKey || prof?.hpkePublicKey);
       byPrismId.set(peer.prismId, {
         id: `peer-${peer.prismId}`,
         prismId: peer.prismId,
         name: this.displayName(peer.prismId, peer.label, peer.role === 'agent' ? 'agent' : 'human'),
         kind: peer.role === 'agent' ? 'agent' : 'human',
         tagline: hasEncryptedKey
-          ? 'Encrypted messaging ready.'
+          ? 'Encrypted chat ready.'
           : peer.role === 'agent'
             ? 'Connected helper ready for threads.'
             : 'Connected person ready for threads.',
         online: isOnline || hasEncryptedKey,
+        hasEncryptionKey: hasEncryptedKey,
+        ...(prof?.ipnsMailbox ? { ipnsMailbox: prof.ipnsMailbox } : {}),
+        verified: hasEncryptedKey,
       });
     }
     for (const t of this.stitchSnap?.threads ?? []) {
       for (const p of t.participants) {
         if (localIds.has(p.prismId) || byPrismId.has(p.prismId)) continue;
+        const prof = this.stitchSnap?.peerProfiles?.[p.prismId];
+        const hasEncryptedKey = Boolean(prof?.hpkePublicKey);
         byPrismId.set(p.prismId, {
           id: `thread-peer-${p.prismId}`,
           prismId: p.prismId,
           name: this.displayName(p.prismId, p.label, p.kind),
           kind: p.kind,
           ...(p.githubHandle ? { handle: p.githubHandle } : {}),
-          tagline:
-            p.kind === 'agent'
+          tagline: hasEncryptedKey
+            ? 'Encrypted chat ready.'
+            : p.kind === 'agent'
               ? 'Connected helper ready for threads.'
               : 'Synced contact.',
-          online: isOnline,
+          online: isOnline || hasEncryptedKey,
+          hasEncryptionKey: hasEncryptedKey,
+          ...(prof?.ipnsMailbox ? { ipnsMailbox: prof.ipnsMailbox } : {}),
+          verified: hasEncryptedKey,
         });
       }
     }
     for (const custom of this.state.customContacts) {
       if (localIds.has(custom.prismId)) continue;
-      byPrismId.set(custom.prismId, custom);
+      const existing = byPrismId.get(custom.prismId);
+      const prof = this.stitchSnap?.peerProfiles?.[custom.prismId];
+      const hasEncryptedKey = Boolean(
+        custom.hasEncryptionKey || existing?.hasEncryptionKey || prof?.hpkePublicKey,
+      );
+      const ipnsMailbox = custom.ipnsMailbox || existing?.ipnsMailbox || prof?.ipnsMailbox;
+      byPrismId.set(custom.prismId, {
+        ...existing,
+        ...custom,
+        hasEncryptionKey: hasEncryptedKey,
+        ...(ipnsMailbox ? { ipnsMailbox } : {}),
+        verified: Boolean(custom.verified || existing?.verified || hasEncryptedKey),
+        online: Boolean(existing?.online || hasEncryptedKey || custom.online),
+        tagline: hasEncryptedKey ? 'Encrypted chat ready.' : custom.tagline,
+      });
     }
     return Array.from(byPrismId.values());
   }
@@ -692,7 +795,7 @@ export class VerdantMessagingStore {
     const totalUnread = threads.reduce((sum, t) => sum + t.unreadCount, 0);
     const inviteUrl =
       typeof window !== 'undefined' && this.stitchSnap?.connected
-        ? getVerdantStitchSyncClient().getInviteUrl()
+        ? this.getStitchClient().getInviteUrl()
         : null;
 
     const mergedSpacePolicies: Record<string, SpaceContextPolicy> = {
@@ -707,6 +810,7 @@ export class VerdantMessagingStore {
 
     return {
       localUser,
+      localDisplayName: this.state.localDisplayName?.trim() || this.stitchSnap?.config?.handle || '',
       contacts,
       threads,
       activeThreadId: activeId,
@@ -714,10 +818,17 @@ export class VerdantMessagingStore {
       activeEvents,
       reactionsByEventId,
       spacePolicies: mergedSpacePolicies,
-      stitchConnected: Boolean(this.stitchSnap?.connected || this.stitchSnap?.ipnsConnected),
+      stitchConnected: Boolean(
+        this.stitchSnap?.connected ||
+          this.stitchSnap?.ipnsConnected ||
+          this.stitchSnap?.hostChatConnected,
+      ),
+      hostChatConnected: Boolean(this.stitchSnap?.hostChatConnected),
       stitchHandle: this.stitchSnap?.config?.handle ?? null,
       inviteUrl,
       pendingContactInvite: this.pendingContactInvite,
+      lastAcceptedContact: this.lastAcceptedContact,
+      lastSyncError: this.lastSyncError,
       helperGrants: this.state.helperGrants ?? [],
       totalUnread,
       totalPendingApprovals,
@@ -766,6 +877,9 @@ export class VerdantMessagingStore {
     readonly handle?: string;
     readonly prismId?: string;
     readonly tagline?: string;
+    readonly hasEncryptionKey?: boolean;
+    readonly ipnsMailbox?: string;
+    readonly verified?: boolean;
   }): MessagingContact {
     const cleanName = params.name.trim();
     if (!cleanName) throw new Error('refused: contact name cannot be empty');
@@ -796,6 +910,9 @@ export class VerdantMessagingStore {
               : '2nd-degree contact (contact of a contact).'
             : '1st-degree direct contact.'),
       online: true,
+      ...(params.hasEncryptionKey !== undefined ? { hasEncryptionKey: params.hasEncryptionKey } : {}),
+      ...(params.ipnsMailbox ? { ipnsMailbox: params.ipnsMailbox } : {}),
+      ...(params.verified !== undefined ? { verified: params.verified } : {}),
     };
     this.state = {
       ...this.state,
@@ -971,15 +1088,29 @@ export class VerdantMessagingStore {
     const title = params.title?.trim() || defaultTitle;
     const now = new Date().toISOString();
 
-    // If connected over IPNS/Push or legacy stream and syncToStitch is enabled, publish live
-    if (params.syncToStitch && (this.stitchSnap?.connected || this.stitchSnap?.ipnsConnected)) {
+    const hasEncryptedPeer = list.some(
+      (p) =>
+        p.prismId !== localUser.prismId &&
+        p.prismId !== VERDANT_LOCAL_ASSISTANT_PRISM_ID &&
+        Boolean(this.stitchSnap?.peerProfiles?.[p.prismId]?.hpkePublicKey),
+    );
+    const canSyncLive = Boolean(
+      this.stitchSnap?.connected ||
+        this.stitchSnap?.ipnsConnected ||
+        this.stitchSnap?.hostChatConnected ||
+        hasEncryptedPeer,
+    );
+
+    // If connected over host relay, IPNS/Push, or legacy stream (or any participant is a verified encrypted peer), publish live
+    if ((params.syncToStitch || hasEncryptedPeer) && canSyncLive) {
       const stitchParticipants: StitchParticipant[] = list.map((p) => ({
         prismId: p.prismId,
         kind: p.kind,
         label: p.name.replace(/ \(You\)$/, ''),
         ...(p.handle ? { githubHandle: p.handle } : {}),
       }));
-      void getVerdantStitchSyncClient()
+      this.lastSyncError = null;
+      void this.getStitchClient()
         .createThread({ title, participants: stitchParticipants })
         .then((res) => {
           if (res.ok && res.thread) {
@@ -987,6 +1118,9 @@ export class VerdantMessagingStore {
               this.assignThreadToSpace(res.thread.id, params.spaceId);
             }
             this.selectThread(res.thread.id);
+          } else if (!res.ok) {
+            this.lastSyncError = res.error ?? 'Could not create encrypted thread.';
+            this.recompute();
           }
         });
       // Return optimistic placeholder metadata; Stitch SSE ingests the real thread immediately
@@ -1041,7 +1175,7 @@ export class VerdantMessagingStore {
 
     const stitchTarget = this.stitchSnap?.threads.find((t) => t.id === threadId);
     if (stitchTarget) {
-      void getVerdantStitchSyncClient().updateThread({
+      void this.getStitchClient().updateThread({
         ...stitchTarget,
         title: clean,
         updatedAt: now,
@@ -1081,7 +1215,7 @@ export class VerdantMessagingStore {
         mlsEpoch: stitchTarget.mlsEpoch + 1,
         updatedAt: now,
       };
-      const client = getVerdantStitchSyncClient();
+      const client = this.getStitchClient();
       void client.updateThread(nextThread).then(() =>
         client.sendEvent({
           threadId,
@@ -1105,6 +1239,17 @@ export class VerdantMessagingStore {
         ...(contact.handle ? { handle: contact.handle } : {}),
       },
     ];
+    // Adding a real invited peer contact with an encryption key promotes the conversation to a live encrypted thread.
+    if (this.stitchSnap?.peerProfiles?.[contact.prismId]?.hpkePublicKey) {
+      this.createThread({
+        title: target.title === 'Notes to Self' ? contact.name : target.title,
+        participants: nextParticipants,
+        includeSelf: false,
+        syncToStitch: true,
+        ...(target.spaceId ? { spaceId: target.spaceId } : {}),
+      });
+      return;
+    }
     const nextThreads = [...this.state.localThreads];
     nextThreads[idx] = {
       ...target,
@@ -1150,7 +1295,7 @@ export class VerdantMessagingStore {
         mlsEpoch: stitchTarget.mlsEpoch + 1,
         updatedAt: now,
       };
-      const client = getVerdantStitchSyncClient();
+      const client = this.getStitchClient();
       void client.updateThread(nextThread).then(() =>
         client.sendEvent({
           threadId,
@@ -1239,7 +1384,7 @@ export class VerdantMessagingStore {
     const thread = this.snapshot.threads.find((t) => t.id === threadId);
     if (!thread) return;
     if (thread.source === 'stitch') {
-      await getVerdantStitchSyncClient().sendEvent({
+      await this.getStitchClient().sendEvent({
         threadId,
         kind: 'message',
         body,
@@ -1326,7 +1471,7 @@ export class VerdantMessagingStore {
     this.savePersisted();
 
     if (thread.source === 'stitch') {
-      const res = await getVerdantStitchSyncClient().sendEvent({
+      const res = await this.getStitchClient().sendEvent({
         threadId,
         kind,
         body: trimmed,
@@ -1348,19 +1493,27 @@ export class VerdantMessagingStore {
   }
 
   /**
-   * Generates a one-time signed JSContact Address Book invite URL (ZERO sync-channel leakage).
-   * Accepting this invite adds the sender ONLY to the recipient's Address Book.
+   * Generates a one-time signed JSContact Address Book invite URL (ZERO sync-channel leakage)
+   * carrying our public encryption key and public mailbox address for E2EE peer messaging.
    */
   async createAddressBookInviteUrl(note?: string): Promise<string> {
     const localUser = this.resolveLocalUser();
-    const client = getVerdantStitchSyncClient();
-    const identity = await client.ensureIdentity(localUser.handle || localUser.name.replace(/ \(You\)$/, ''));
-    const card = await createContactInviteCard(identity, {
-      displayName: localUser.name.replace(/ \(You\)$/, ''),
+    const displayName =
+      this.state.localDisplayName?.trim() ||
+      localUser.handle ||
+      localUser.name.replace(/ \(You\)$/, '');
+    const client = this.getStitchClient();
+    const meta = await client.getOwnPublicProfileMeta(displayName);
+    const card = await createContactInviteCard(meta.identity, {
+      displayName,
       kind: 'human',
       handle: localUser.handle,
       note,
+      hpkePublicKey: meta.hpkePublicKey || undefined,
+      ipnsMailbox: meta.ipnsMailbox || undefined,
     });
+    client.registerIssuedInviteId(card.inviteId);
+    void client.publishOwnProfile({ label: displayName }).catch(() => {});
     const baseUrl =
       typeof window !== 'undefined'
         ? `${window.location.origin}${window.location.pathname}`
@@ -1378,22 +1531,98 @@ export class VerdantMessagingStore {
     return true;
   }
 
-  acceptPendingContactInvite(): MessagingContact | null {
+  async inspectContactInviteInput(
+    raw: string,
+  ): Promise<
+    | { readonly ok: true; readonly card: SignedContactInviteCard }
+    | { readonly ok: false; readonly error: string }
+  > {
+    const parsed = await parseContactInviteInput(raw);
+    if (!parsed.ok) {
+      return { ok: false, error: parsed.reason };
+    }
+    const localUser = this.resolveLocalUser();
+    if (parsed.card.uid === localUser.prismId) {
+      return {
+        ok: false,
+        error: 'That is your own invite link — share it with someone else to connect.',
+      };
+    }
+    this.pendingContactInvite = parsed.card;
+    this.recompute();
+    return { ok: true, card: parsed.card };
+  }
+
+  acceptPendingContactInvite(opts?: { readonly startChat?: boolean }): MessagingContact | null {
     const card = this.pendingContactInvite;
     if (!card) return null;
+    const hpkePublicKey = card.cryptoKeys.hpke;
+    const ipnsMailbox = card.onlineServices?.verdant?.ipnsMailbox;
     const contact = this.addContact({
       name: card.name.full,
       kind: card.kind,
       degree: 1,
       handle: card.handle,
       prismId: card.uid,
-      tagline: card.note || 'Added via signed Address Book invite — nothing shared yet.',
+      hasEncryptionKey: Boolean(hpkePublicKey),
+      ipnsMailbox,
+      verified: true,
+      tagline: hpkePublicKey
+        ? 'Encrypted chat ready.'
+        : card.note || 'Added via signed Address Book invite — nothing shared yet.',
     });
     this.pendingContactInvite = null;
     if (typeof window !== 'undefined' && window.location.hash.includes('contact-invite=')) {
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
     }
+    const localDisplayName =
+      this.state.localDisplayName?.trim() ||
+      this.resolveLocalUser().handle ||
+      this.resolveLocalUser().name.replace(/ \(You\)$/, '');
+    const client = this.stitchClient;
+    if (client) {
+      void client.registerContactPeer({
+        prismId: card.uid,
+        label: card.name.full,
+        kind: card.kind,
+        publicKeyJwk: card.cryptoKeys.p256,
+        hpkePublicKey,
+        ipnsMailbox,
+        inResponseToInviteId: card.inviteId,
+        localLabel: localDisplayName,
+      });
+    }
+    this.lastAcceptedContact = {
+      prismId: contact.prismId,
+      name: contact.name,
+      mutualAutoSent: Boolean(client?.isHostChatAvailable()),
+    };
     this.recompute();
+
+    if (opts?.startChat) {
+      const existing = this.snapshot.threads.find(
+        (t) =>
+          t.topology === '2-way' &&
+          t.participants.some((p) => p.prismId === contact.prismId) &&
+          t.participants.some((p) => p.prismId === this.snapshot.localUser.prismId),
+      );
+      if (existing) {
+        this.selectThread(existing.id);
+      } else {
+        this.createThread({
+          title: contact.name,
+          participants: [
+            {
+              prismId: contact.prismId,
+              name: contact.name,
+              kind: contact.kind,
+              ...(contact.handle ? { handle: contact.handle } : {}),
+            },
+          ],
+          syncToStitch: Boolean(hpkePublicKey || this.snapshot.stitchConnected),
+        });
+      }
+    }
     return contact;
   }
 
@@ -1495,6 +1724,8 @@ export class VerdantMessagingStore {
   dispose(): void {
     this.stitchUnsub?.();
     this.stitchUnsub = null;
+    this.contactAcceptUnsub?.();
+    this.contactAcceptUnsub = null;
     if (this.hashChangeHandler && typeof window !== 'undefined') {
       window.removeEventListener('hashchange', this.hashChangeHandler);
       this.hashChangeHandler = null;

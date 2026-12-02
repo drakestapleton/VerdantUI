@@ -282,7 +282,8 @@ export const ThreadSidebar: FC<ThreadSidebarProps> = ({
                               {thread.source === 'stitch' && (
                                 <span
                                   className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
-                                  aria-label="Live synced thread"
+                                  title="Encrypted live thread"
+                                  aria-label="Encrypted live thread"
                                 />
                               )}
                               <span className="truncate">{thread.title}</span>
