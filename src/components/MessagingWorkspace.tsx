@@ -14,9 +14,11 @@
  */
 
 import { HeldDraftsNotice } from './HeldDraftsNotice';
+import { AVAILABILITY_DOT_CLASS, ThreadParticipantsSidebar } from './ThreadParticipantsSidebar';
 import {
   Fragment,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -35,6 +37,7 @@ import {
   Layers,
   Link2,
   MessageSquarePlus,
+  PanelRight,
   Paperclip,
   Pencil,
   Search,
@@ -47,6 +50,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { getVerdantStitchSyncClient } from '../engine/verdantStitchSync';
+import { projectThreadParticipantsWithAvailability } from '../engine/verdantParticipantAvailability';
 import {
   extractApprovalDetails,
   getVerdantMessagingStore,
@@ -236,6 +240,10 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
   const [renameDraft, setRenameDraft] = useState('');
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState('');
+  const [participantsSidebarOpen, setParticipantsSidebarOpen] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1280,
+  );
+  const [availabilityNowMs, setAvailabilityNowMs] = useState<number>(() => Date.now());
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -271,6 +279,74 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
     }
   };
   const activeEvents = snap.activeEvents;
+
+  useEffect(() => {
+    const id = setInterval(() => setAvailabilityNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const ownHelperPrismIds = useMemo(() => {
+    const ids = new Set<string>();
+    const localIds = new Set(
+      [stitchSnap.localPrismId, snap.localUser.prismId, ...(stitchSnap.linkedPrismIds ?? [])].filter(
+        (x): x is string => Boolean(x),
+      ),
+    );
+    for (const authz of stitchSnap.helperAuthorizations) {
+      if (localIds.has(authz.ownerPrismId)) ids.add(authz.helperPrismId);
+    }
+    for (const c of snap.contacts) {
+      if (c.kind === 'agent' && c.id.startsWith('contact-')) ids.add(c.prismId);
+    }
+    return ids;
+  }, [
+    stitchSnap.localPrismId,
+    stitchSnap.linkedPrismIds,
+    stitchSnap.helperAuthorizations,
+    snap.localUser.prismId,
+    snap.contacts,
+  ]);
+
+  const activeParticipantsProjection = useMemo(() => {
+    if (!activeThread) return null;
+    const stitchThread = stitchSnap.threads.find((t) => t.id === activeThread.id);
+    const eventsByThread =
+      activeThread.source === 'local'
+        ? {
+            ...stitchSnap.eventsByThread,
+            [activeThread.id]: activeEvents.map((ev) => ({
+              senderPrismId: ev.senderPrismId,
+              at: ev.at,
+            })),
+          }
+        : stitchSnap.eventsByThread;
+    return projectThreadParticipantsWithAvailability({
+      thread: stitchThread ?? activeThread,
+      localPrismId: stitchSnap.localPrismId ?? snap.localUser.prismId,
+      linkedPrismIds: stitchSnap.linkedPrismIds,
+      selfConnected: Boolean(stitchSnap.ipnsConnected || stitchSnap.connected),
+      contacts: snap.contacts,
+      peers: stitchSnap.peers,
+      peerProfiles: stitchSnap.peerProfiles,
+      peerLastSeenAt: stitchSnap.peerLastSeenAt,
+      peerAvailability: stitchSnap.peerAvailability,
+      eventsByThread,
+      viewerThreads: stitchSnap.threads,
+      heldDrafts: stitchSnap.heldDrafts,
+      revokedHelpers: stitchSnap.revokedHelpers,
+      helperAuthorizations: stitchSnap.helperAuthorizations,
+      ownHelperPrismIds,
+      nowMs: availabilityNowMs,
+    });
+  }, [
+    activeThread,
+    activeEvents,
+    stitchSnap,
+    snap.localUser.prismId,
+    snap.contacts,
+    ownHelperPrismIds,
+    availabilityNowMs,
+  ]);
 
   const prevThreadIdRef = useRef<string | undefined>(undefined);
   const wasAtBottomRef = useRef<boolean>(true);
@@ -677,40 +753,79 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
                 )}
               </div>
 
-              {/* Participant chips (add/remove supported on BOTH local and live synced threads) */}
+              {/* Participant summary (when sidebar is open) or compact chips (when collapsed) */}
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                {activeThread.participants.map((p) => {
-                  const isSelf = p.prismId === snap.localUser.prismId;
-                  const canRemove = activeThread.participants.length > 1;
-                  return (
+                {participantsSidebarOpen && activeParticipantsProjection ? (
+                  <button
+                    type="button"
+                    data-testid="participants-summary-pill"
+                    onClick={() => setParticipantsSidebarOpen(false)}
+                    title="Hide participants and availability"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#141B26] dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
                     <span
-                      key={p.prismId}
-                      data-testid={`participant-chip-${p.prismId}`}
-                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-                        p.kind === 'agent'
-                          ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-200'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-[#141B26] dark:text-slate-200'
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        activeParticipantsProjection.onlineCount > 0 ? 'bg-emerald-500' : 'bg-slate-400'
                       }`}
-                    >
-                      {p.kind === 'agent' ? (
-                        <Sparkles className="h-3 w-3 shrink-0" />
-                      ) : (
-                        <User className="h-3 w-3 shrink-0" />
-                      )}
-                      <span>{isSelf ? 'You' : p.name}</span>
-                      {canRemove && (
-                        <button
-                          type="button"
-                          aria-label={`Remove ${p.name} from thread`}
-                          onClick={() => store.removeParticipantFromThread(activeThread.id, p.prismId)}
-                          className="ml-0.5 rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/10"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      )}
+                    />
+                    <span>
+                      {activeParticipantsProjection.totalCount}{' '}
+                      {activeParticipantsProjection.totalCount === 1 ? 'participant' : 'participants'} ·{' '}
+                      {activeParticipantsProjection.onlineCount} online
                     </span>
-                  );
-                })}
+                  </button>
+                ) : (
+                  activeThread.participants.map((p) => {
+                    const isSelf = p.prismId === snap.localUser.prismId;
+                    const canRemove = activeThread.participants.length > 1;
+                    const projected = activeParticipantsProjection?.all.find(
+                      (item) => item.prismId === p.prismId,
+                    );
+                    const dotClass = projected
+                      ? AVAILABILITY_DOT_CLASS[projected.availability.status]
+                      : null;
+                    return (
+                      <span
+                        key={p.prismId}
+                        data-testid={`participant-chip-${p.prismId}`}
+                        title={
+                          projected
+                            ? `${projected.availability.label} — ${projected.availability.detail}`
+                            : undefined
+                        }
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                          p.kind === 'agent'
+                            ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-200'
+                            : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-[#141B26] dark:text-slate-200'
+                        }`}
+                      >
+                        {dotClass && (
+                          <span
+                            aria-hidden="true"
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}
+                          />
+                        )}
+                        {p.kind === 'agent' ? (
+                          <Sparkles className="h-3 w-3 shrink-0" />
+                        ) : (
+                          <User className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>{isSelf ? 'You' : p.name}</span>
+                        {canRemove && (
+                          <button
+                            type="button"
+                            aria-label={`Remove ${p.name} from thread`}
+                            onClick={() => store.removeParticipantFromThread(activeThread.id, p.prismId)}
+                            className="ml-0.5 rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/10"
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })
+                )}
 
                 <div className="relative">
                   <button
@@ -814,6 +929,24 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="toggle-participants-sidebar-btn"
+                onClick={() => setParticipantsSidebarOpen((prev) => !prev)}
+                aria-label="Show participants and availability"
+                aria-pressed={participantsSidebarOpen}
+                title="Show participants and availability"
+                className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors ${
+                  participantsSidebarOpen
+                    ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#141B26] dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <PanelRight className="h-3.5 w-3.5" />
+                <span className="tabular-nums">
+                  {activeParticipantsProjection?.totalCount ?? activeThread.participants.length}
+                </span>
+              </button>
               <button
                 type="button"
                 data-testid="toggle-thread-search-btn"
@@ -1034,12 +1167,15 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Message Timeline */}
-      <div
-        ref={scrollRef}
-        data-testid="messaging-timeline"
-        className="flex-1 overflow-y-auto px-4 py-5 sm:px-6"
-      >
+      {/* Timeline + Composer + Collapsible Participants & Availability Sidebar */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          {/* Message Timeline */}
+          <div
+            ref={scrollRef}
+            data-testid="messaging-timeline"
+            className="flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+          >
         <div className="mx-auto max-w-3xl space-y-3">
           {!activeThread ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-[#0F141C]">
@@ -1539,6 +1675,20 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
           </div>
         </div>
       )}
+        </div>
+
+        {activeThread && activeParticipantsProjection && participantsSidebarOpen && (
+          <ThreadParticipantsSidebar
+            projection={activeParticipantsProjection}
+            variant="panel"
+            onClose={() => setParticipantsSidebarOpen(false)}
+            canRemove={() => activeThread.participants.length > 1}
+            onRemoveParticipant={(prismId) =>
+              store.removeParticipantFromThread(activeThread.id, prismId)
+            }
+          />
+        )}
+      </div>
 
       {/* New Thread Modal (1-way, 2-way, N-way across H2H, H2M, M2M) */}
       {newThreadModalOpen && (

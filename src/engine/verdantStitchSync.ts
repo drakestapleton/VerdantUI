@@ -74,6 +74,11 @@ import {
   type SignedHelperJoinRequest,
   type SignedHelperRevocation,
 } from './verdantHelperOnboarding';
+import {
+  AVAILABILITY_STATUS_SCHEMA,
+  verifySignedAvailabilityStatus,
+  type SignedAvailabilityStatus,
+} from './verdantParticipantAvailability';
 
 export type StitchThreadCardinality = 'self' | 'dyadic' | 'multi-party';
 export type StitchEventKind = 'message' | 'decision' | 'proposal' | 'approval' | 'frame-update';
@@ -155,8 +160,10 @@ export interface StitchRelayPayload {
     readonly role: string;
     readonly label: string;
     readonly publicKeyJwk?: JsonWebKey;
+    readonly updatedAt?: string;
   };
   readonly profile?: SubstrateProfileRecord;
+  readonly availabilityStatus?: SignedAvailabilityStatus;
   readonly sealedChat?: SealedChatEnvelopePayload;
   readonly thread?: StitchThread;
   readonly event?: StitchThreadEvent;
@@ -205,6 +212,8 @@ export interface StitchSyncSnapshot {
     readonly hpkePublicKey?: string;
   }[];
   readonly peerProfiles: Readonly<Record<string, SubstrateProfileRecord>>;
+  readonly peerLastSeenAt: Readonly<Record<string, string>>;
+  readonly peerAvailability?: Readonly<Record<string, SignedAvailabilityStatus>>;
   readonly threads: readonly StitchThread[];
   readonly eventsByThread: Readonly<Record<string, readonly StitchThreadEvent[]>>;
   readonly spacePolicies: Readonly<Record<string, StitchSpacePolicy>>;
@@ -511,6 +520,8 @@ export class VerdantStitchSyncClient {
     { prismId: string; role: string; label: string; hpkePublicKey?: string }
   >();
   private peerProfilesMap = new Map<string, SubstrateProfileRecord>();
+  private peerLastSeenMap = new Map<string, string>();
+  private peerAvailabilityMap = new Map<string, SignedAvailabilityStatus>();
   private archiveLoaded = false;
   private profilePublished = false;
   private helperGrantsFlushed = false;
@@ -555,6 +566,8 @@ export class VerdantStitchSyncClient {
     ipnsPeerMailboxes: [],
     peers: Array.from(this.peersMap.values()),
     peerProfiles: Object.fromEntries(this.peerProfilesMap.entries()),
+    peerLastSeenAt: {},
+    peerAvailability: {},
     threads: [],
     eventsByThread: {},
     spacePolicies: {},
@@ -627,11 +640,21 @@ export class VerdantStitchSyncClient {
     for (const [k, v] of this.peerProfilesMap.entries()) {
       peerProfilesObj[k] = v;
     }
+    const peerLastSeenObj: Record<string, string> = {};
+    for (const [k, v] of this.peerLastSeenMap.entries()) {
+      peerLastSeenObj[k] = v;
+    }
+    const peerAvailabilityObj: Record<string, SignedAvailabilityStatus> = {};
+    for (const [k, v] of this.peerAvailabilityMap.entries()) {
+      peerAvailabilityObj[k] = v;
+    }
     this.snapshot = {
       ...this.snapshot,
       ...patch,
       peers: Array.from(this.peersMap.values()),
       peerProfiles: peerProfilesObj,
+      peerLastSeenAt: peerLastSeenObj,
+      peerAvailability: peerAvailabilityObj,
       threads: Array.from(this.threadsMap.values()).sort((a, b) =>
         b.updatedAt.localeCompare(a.updatedAt),
       ),
@@ -663,6 +686,20 @@ export class VerdantStitchSyncClient {
 
   isHelperRevoked(prismId: string): boolean {
     return this.getRevokedPrismIds().has(prismId);
+  }
+
+  /** Monotone max ISO timestamp for cryptographically verified peer activity (never revoked or far-future). */
+  private recordPeerLastSeen(prismId: string | undefined, isoTimestamp: string | undefined): void {
+    if (!prismId || !isoTimestamp) return;
+    if (this.getRevokedPrismIds().has(prismId)) return;
+    const nextMs = Date.parse(isoTimestamp);
+    if (!Number.isFinite(nextMs)) return;
+    if (nextMs > Date.now() + 60_000) return;
+    const prevIso = this.peerLastSeenMap.get(prismId);
+    const prevMs = prevIso ? Date.parse(prevIso) : Number.NEGATIVE_INFINITY;
+    if (!Number.isFinite(prevMs) || nextMs > prevMs) {
+      this.peerLastSeenMap.set(prismId, isoTimestamp);
+    }
   }
 
   /** Mailboxes of active one-time helper invites awaiting a join request (Step 6). */
@@ -742,6 +779,7 @@ export class VerdantStitchSyncClient {
     for (const prof of archived.peerProfiles ?? []) {
       if (prof?.prismId && prof.hpkePublicKey && !this.peerProfilesMap.has(prof.prismId)) {
         this.peerProfilesMap.set(prof.prismId, prof);
+        this.recordPeerLastSeen(prof.prismId, prof.updatedAt);
         void this.retryHeldThreadPayloads();
         this.peersMap.set(prof.prismId, {
           prismId: prof.prismId,
@@ -763,6 +801,7 @@ export class VerdantStitchSyncClient {
       for (const ev of evs) {
         if (!list.some((x) => x.id === ev.id)) {
           list.push(ev);
+          this.recordPeerLastSeen(ev.senderPrismId, ev.at);
           changed = true;
         }
       }
@@ -1042,11 +1081,15 @@ export class VerdantStitchSyncClient {
         }
         return;
       }
+      const envMeta = {
+        envelopeSenderPrismId: envelope.senderPrismId,
+        envelopeIssuedAt: envelope.issuedAt,
+      };
       if (rp.type === SUBSTRATE_PROFILE_SCHEMA && rp.profile?.prismId) {
         // Cryptographic sender binding: profile.prismId MUST match outer signed envelope senderPrismId
         if (envelope.senderPrismId === rp.profile.prismId) {
-          await this.ingestRelayMessage(rp);
-          ingested += 1;
+          const res = await this.ingestRelayMessage(rp, envMeta);
+          if (res.accepted) ingested += 1;
         }
         return;
       }
@@ -1066,8 +1109,8 @@ export class VerdantStitchSyncClient {
           return;
         }
       }
-      await this.ingestRelayMessage(rp);
-      ingested += 1;
+      const res = await this.ingestRelayMessage(rp, envMeta);
+      if (res.accepted) ingested += 1;
     };
 
     for (const item of collected) {
@@ -1133,8 +1176,11 @@ export class VerdantStitchSyncClient {
       }
       // Never auto-admit a non-member or revoked sender into an existing thread just because
       // they posted an event: membership changes come solely from authorized thread records.
-      await this.ingestRelayMessage(item.payload);
-      ingested += 1;
+      const res = await this.ingestRelayMessage(item.payload, {
+        envelopeSenderPrismId: item.envelope.senderPrismId,
+        envelopeIssuedAt: item.envelope.issuedAt,
+      });
+      if (res.accepted) ingested += 1;
     }
 
     if (ingested > 0) {
@@ -1322,7 +1368,7 @@ export class VerdantStitchSyncClient {
             .then(async () => {
               // An unsigned relay frame can never change thread membership.
               if (payload.type === 'verdant/thread-created/1' || payload.type === 'verdant/thread-updated/1') return;
-              await this.ingestRelayMessage(payload);
+              await this.ingestRelayMessage(payload, { unsignedRelay: true });
             })
             .catch(() => {});
         } catch {
@@ -1375,18 +1421,33 @@ export class VerdantStitchSyncClient {
     const relayPayload = (verdict.envelope.payload as { relayPayload?: StitchRelayPayload })
       ?.relayPayload;
     if (relayPayload && typeof relayPayload === 'object') {
+      if (
+        relayPayload.type === SUBSTRATE_PROFILE_SCHEMA &&
+        relayPayload.profile?.prismId &&
+        verdict.envelope.senderPrismId !== relayPayload.profile.prismId
+      ) {
+        this.emit({
+          refusedCount: this.snapshot.refusedCount + 1,
+          lastRefusal: `refused: substrate profile sender mismatch (${verdict.envelope.senderPrismId} != ${relayPayload.profile.prismId})`,
+        });
+        return;
+      }
       if ((relayPayload.type === 'verdant/thread-created/1' || relayPayload.type === 'verdant/thread-updated/1') && relayPayload.thread?.id) {
         const reason = threadRecordRefusal(
           this.threadsMap.get(relayPayload.thread.id),
           relayPayload.thread,
           verdict.envelope.senderPrismId,
+          this.getRevokedPrismIds(),
         );
         if (reason) {
           this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
           return;
         }
       }
-      await this.ingestRelayMessage(relayPayload);
+      await this.ingestRelayMessage(relayPayload, {
+        envelopeSenderPrismId: verdict.envelope.senderPrismId,
+        envelopeIssuedAt: verdict.envelope.issuedAt,
+      });
     }
   }
 
@@ -1692,7 +1753,7 @@ export class VerdantStitchSyncClient {
           .then(async () => {
             // An unsigned relay frame can never change thread membership.
             if (payload.type === 'verdant/thread-created/1' || payload.type === 'verdant/thread-updated/1') return;
-            await this.ingestRelayMessage(payload);
+            await this.ingestRelayMessage(payload, { unsignedRelay: true });
           })
           .catch(() => {});
       } catch {
@@ -1820,7 +1881,14 @@ export class VerdantStitchSyncClient {
    * Processes a single relay frame with strict cryptographic & membership verification
    * (public for deterministic unit testing of forged/tampered/non-member refusals).
    */
-  async ingestRelayMessage(payload: StitchRelayPayload): Promise<{ readonly accepted: boolean; readonly reason?: string }> {
+  async ingestRelayMessage(
+    payload: StitchRelayPayload,
+    opts?: {
+      readonly envelopeSenderPrismId?: string;
+      readonly envelopeIssuedAt?: string;
+      readonly unsignedRelay?: boolean;
+    },
+  ): Promise<{ readonly accepted: boolean; readonly reason?: string }> {
     const revokedIds = this.getRevokedPrismIds();
 
     if (payload.type === HELPER_REVOCATION_SCHEMA && payload.helperRevocation?.targetPrismId) {
@@ -1840,6 +1908,8 @@ export class VerdantStitchSyncClient {
       saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
       this.peerProfilesMap.delete(rev.targetPrismId);
       this.peersMap.delete(rev.targetPrismId);
+      this.peerLastSeenMap.delete(rev.targetPrismId);
+      this.peerAvailabilityMap.delete(rev.targetPrismId);
       forgetMailbox(rev.targetPrismId);
       for (const [reqId, req] of this.pendingJoinRequestsMap.entries()) {
         if (req.helperPrismId === rev.targetPrismId) this.pendingJoinRequestsMap.delete(reqId);
@@ -1889,6 +1959,9 @@ export class VerdantStitchSyncClient {
       saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
       rememberMailbox(authz.helperPrismId, authz.helperIpnsMailbox);
       this.registerAuthorizedHelperPeer(authz);
+      if (opts?.envelopeSenderPrismId && opts?.envelopeIssuedAt) {
+        this.recordPeerLastSeen(opts.envelopeSenderPrismId, opts.envelopeIssuedAt);
+      }
       this.emit();
       return { accepted: true };
     }
@@ -1905,12 +1978,48 @@ export class VerdantStitchSyncClient {
         return { accepted: false, reason };
       }
       this.contactReturnAcksMap.set(`${verdict.ack.issuerPrismId}::${verdict.ack.inviteId}::${verdict.ack.returnInviteId}`, verdict.ack);
+      this.recordPeerLastSeen(verdict.ack.issuerPrismId, verdict.ack.acknowledgedAt);
+      if (opts?.envelopeSenderPrismId === verdict.ack.issuerPrismId) {
+        this.recordPeerLastSeen(opts.envelopeSenderPrismId, opts.envelopeIssuedAt);
+      }
+      this.emit();
+      return { accepted: true };
+    }
+
+    if (payload.type === AVAILABILITY_STATUS_SCHEMA) {
+      if (!opts?.envelopeSenderPrismId) {
+        const reason =
+          'refused ERR_SPOOFED_AVAILABILITY: availability status requires verified envelope senderPrismId';
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+        return { accepted: false, reason };
+      }
+      const verdict = verifySignedAvailabilityStatus({
+        status: payload.availabilityStatus,
+        envelopeSenderPrismId: opts.envelopeSenderPrismId,
+        revokedPrismIds: revokedIds,
+      });
+      if (!verdict.ok) {
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: verdict.reason });
+        return { accepted: false, reason: verdict.reason };
+      }
+      const next = verdict.status;
+      const prev = this.peerAvailabilityMap.get(next.prismId);
+      if (!prev || Date.parse(next.updatedAt) >= Date.parse(prev.updatedAt)) {
+        this.peerAvailabilityMap.set(next.prismId, next);
+      }
+      this.recordPeerLastSeen(next.prismId, next.updatedAt);
+      this.recordPeerLastSeen(opts.envelopeSenderPrismId, opts.envelopeIssuedAt);
       this.emit();
       return { accepted: true };
     }
 
     if (payload.type === SUBSTRATE_PROFILE_SCHEMA && payload.profile?.prismId) {
       const prof = payload.profile;
+      if (opts?.envelopeSenderPrismId && opts.envelopeSenderPrismId !== prof.prismId) {
+        const reason = `refused: substrate profile sender mismatch (${opts.envelopeSenderPrismId} != ${prof.prismId})`;
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+        return { accepted: false, reason };
+      }
       if (revokedIds.has(prof.prismId)) {
         const reason = `refused ERR_HELPER_REVOKED: substrate profile for revoked helper ${prof.prismId}`;
         this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
@@ -1932,6 +2041,12 @@ export class VerdantStitchSyncClient {
         if (typeof prof.ipnsMailbox === 'string') rememberMailbox(prof.prismId, prof.ipnsMailbox);
         void this.retryHeldThreadPayloads();
       }
+      if (!opts?.unsignedRelay) {
+        this.recordPeerLastSeen(prof.prismId, prof.updatedAt);
+        if (opts?.envelopeSenderPrismId === prof.prismId) {
+          this.recordPeerLastSeen(prof.prismId, opts.envelopeIssuedAt);
+        }
+      }
       const myIds = new Set(this.bootedRoot?.linked ?? (this.identity ? [this.identity.prismId] : []));
       if (!myIds.has(prof.prismId)) {
         this.peersMap.set(prof.prismId, {
@@ -1946,6 +2061,16 @@ export class VerdantStitchSyncClient {
     }
     if (payload.type === 'verdant/identity-presence/1' && payload.device?.prismId) {
       const dev = payload.device;
+      if (opts?.envelopeSenderPrismId && opts.envelopeSenderPrismId !== dev.prismId) {
+        const reason = `refused: presence sender mismatch (${opts.envelopeSenderPrismId} != ${dev.prismId})`;
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+        return { accepted: false, reason };
+      }
+      if (revokedIds.has(dev.prismId)) {
+        const reason = `refused ERR_HELPER_REVOKED: presence from revoked identity ${dev.prismId}`;
+        this.emit({ refusedCount: this.snapshot.refusedCount + 1, lastRefusal: reason });
+        return { accepted: false, reason };
+      }
       const thumb = p256KeyThumbprint(dev.publicKeyJwk);
       const existingPin = this.pinnedKeys.get(dev.prismId);
       if (existingPin && thumb && existingPin !== thumb) {
@@ -1964,6 +2089,12 @@ export class VerdantStitchSyncClient {
         role: dev.role,
         label: dev.label,
       });
+      if (!opts?.unsignedRelay) {
+        this.recordPeerLastSeen(dev.prismId, dev.updatedAt);
+        if (opts?.envelopeSenderPrismId === dev.prismId) {
+          this.recordPeerLastSeen(dev.prismId, opts.envelopeIssuedAt);
+        }
+      }
       this.emit();
       return { accepted: true };
     }
@@ -2005,6 +2136,9 @@ export class VerdantStitchSyncClient {
         return { accepted: false, reason };
       }
       const existing = this.threadsMap.get(payload.thread.id);
+      if (opts?.envelopeSenderPrismId && opts?.envelopeIssuedAt) {
+        this.recordPeerLastSeen(opts.envelopeSenderPrismId, opts.envelopeIssuedAt);
+      }
       if (
         !existing ||
         payload.thread.mlsEpoch > existing.mlsEpoch ||
@@ -2012,6 +2146,8 @@ export class VerdantStitchSyncClient {
           payload.thread.updatedAt >= existing.updatedAt)
       ) {
         this.threadsMap.set(payload.thread.id, payload.thread);
+        this.emit();
+      } else if (opts?.envelopeSenderPrismId && opts?.envelopeIssuedAt) {
         this.emit();
       }
       return { accepted: true };
@@ -2037,6 +2173,10 @@ export class VerdantStitchSyncClient {
       }
       if (verdict.keyThumbprint && !this.pinnedKeys.has(ev.senderPrismId)) {
         this.pinnedKeys.set(ev.senderPrismId, verdict.keyThumbprint);
+      }
+      this.recordPeerLastSeen(ev.senderPrismId, ev.at);
+      if (opts?.envelopeSenderPrismId === ev.senderPrismId) {
+        this.recordPeerLastSeen(opts.envelopeSenderPrismId, opts.envelopeIssuedAt);
       }
 
       const list = this.eventsMap.get(ev.threadId) ?? [];
@@ -2453,6 +2593,8 @@ export class VerdantStitchSyncClient {
     saveHelperAuthorizations(Array.from(this.helperAuthorizationsMap.values()));
     this.peerProfilesMap.delete(revocation.targetPrismId);
     this.peersMap.delete(revocation.targetPrismId);
+    this.peerLastSeenMap.delete(revocation.targetPrismId);
+    this.peerAvailabilityMap.delete(revocation.targetPrismId);
     forgetMailbox(revocation.targetPrismId);
 
     // Sync legacy minted-agent records and pending invites

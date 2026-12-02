@@ -45,6 +45,7 @@ import {
   type StitchThreadEvent,
 } from './verdantStitchSync';
 import { isThreadVisibleForLinkedIds } from './verdantRootIdentity';
+import { deriveParticipantAvailability } from './verdantParticipantAvailability';
 
 const GENERIC_AGENT_LABEL = 'Verdant Agent';
 
@@ -520,10 +521,40 @@ export class VerdantMessagingStore {
     };
   }
 
+  private isContactOnline(prismId: string, hasHpkeKey: boolean): boolean {
+    const stitch = this.stitchSnap;
+    const revokedIds = new Set((stitch?.revokedHelpers ?? []).map((r) => r.targetPrismId));
+    const profile = stitch?.peerProfiles?.[prismId];
+    const waitingForKey = (stitch?.heldDrafts ?? []).some((d) => d.waitingFor.includes(prismId));
+    let latestThreadEventAt: string | null = null;
+    let latestThreadEventMs = Number.NEGATIVE_INFINITY;
+    for (const evs of Object.values(stitch?.eventsByThread ?? {})) {
+      for (const ev of evs) {
+        if (ev.senderPrismId !== prismId) continue;
+        const ms = Date.parse(ev.at);
+        if (Number.isFinite(ms) && ms > latestThreadEventMs) {
+          latestThreadEventMs = ms;
+          latestThreadEventAt = ev.at;
+        }
+      }
+    }
+    const derived = deriveParticipantAvailability({
+      prismId,
+      isRevoked: revokedIds.has(prismId),
+      isWaitingForKey: waitingForKey,
+      hasHpkeKey,
+      declaredStatus: stitch?.peerAvailability?.[prismId] ?? null,
+      peerLastSeenAt: stitch?.peerLastSeenAt?.[prismId] ?? null,
+      profileUpdatedAt: profile?.updatedAt ?? null,
+      latestThreadEventAt,
+      inboundReach: profile?.inboundReach ?? null,
+    });
+    return derived.status === 'available';
+  }
+
   private buildContacts(localUser: MessagingParticipant): MessagingContact[] {
     const byPrismId = new Map<string, MessagingContact>();
     const localIds = new Set([localUser.prismId, ...(this.stitchSnap?.linkedPrismIds ?? [])]);
-    const isOnline = Boolean(this.stitchSnap?.ipnsConnected || this.stitchSnap?.connected);
     for (const c of BUILTIN_CONTACTS) byPrismId.set(c.prismId, c);
     for (const peer of this.stitchSnap?.peers ?? []) {
       if (localIds.has(peer.prismId)) continue;
@@ -540,12 +571,13 @@ export class VerdantMessagingStore {
           : peer.role === 'agent'
             ? 'Connected helper ready for threads.'
             : 'Connected person ready for threads.',
-        online: isOnline || hasEncryptedKey,
+        online: this.isContactOnline(peer.prismId, hasEncryptedKey),
       });
     }
     for (const t of this.stitchSnap?.threads ?? []) {
       for (const p of t.participants) {
         if (localIds.has(p.prismId) || byPrismId.has(p.prismId)) continue;
+        const hasHpke = Boolean(this.stitchSnap?.peerProfiles?.[p.prismId]?.hpkePublicKey);
         byPrismId.set(p.prismId, {
           id: `thread-peer-${p.prismId}`,
           prismId: p.prismId,
@@ -556,7 +588,7 @@ export class VerdantMessagingStore {
             p.kind === 'agent'
               ? 'Connected helper ready for threads.'
               : 'Synced contact.',
-          online: isOnline,
+          online: this.isContactOnline(p.prismId, hasHpke),
         });
       }
     }
@@ -567,6 +599,7 @@ export class VerdantMessagingStore {
         this.stitchSnap?.peerProfiles?.[custom.prismId]?.hpkePublicKey ||
           existing?.tagline === 'Encrypted messaging ready.',
       );
+      const derivedOnline = this.isContactOnline(custom.prismId, hasHpke);
       if (custom.handshake === 'awaiting-return' && !custom.pendingContactReturn &&
           custom.acceptedInviteId && custom.acceptedInviteExpiresAt &&
           Date.parse(custom.acceptedInviteExpiresAt) > Date.now()) {
@@ -593,22 +626,18 @@ export class VerdantMessagingStore {
       byPrismId.set(custom.prismId, {
         ...custom,
         name: sanitizedName,
+        online: derivedOnline,
         ...(isMutuallyConnected
           ? {
               verified: true,
               mutual: true,
               handshake: 'connected' as const,
-              ...(hasHpke
-                ? { tagline: 'Encrypted messaging ready.', online: true }
-                : existing?.online
-                  ? { online: true }
-                  : {}),
+              ...(hasHpke ? { tagline: 'Encrypted messaging ready.' } : {}),
             }
           : isAwaitingReturn
             ? {
                 handshake: 'awaiting-return' as const,
                 mutual: false,
-                ...(hasHpke || existing?.online ? { online: true } : {}),
               }
             : isUnverifiedPhantomPrismId(custom.prismId)
               ? {
@@ -616,10 +645,8 @@ export class VerdantMessagingStore {
                   tagline: 'Unverified contact (no key) — remove and invite with a signed link.',
                 }
               : hasHpke
-                ? { tagline: 'Encrypted messaging ready.', online: true }
-                : existing?.online
-                  ? { online: true }
-                  : {}),
+                ? { tagline: 'Encrypted messaging ready.' }
+                : {}),
       });
     }
     return Array.from(byPrismId.values());
@@ -1008,7 +1035,7 @@ export class VerdantMessagingStore {
               ? `2nd-degree contact via ${params.introducedBy.trim()}.`
               : '2nd-degree contact (contact of a contact).'
             : '1st-degree direct contact.'),
-      online: true,
+      online: false,
     };
     const customContacts = [
       ...this.state.customContacts.filter((c) => {

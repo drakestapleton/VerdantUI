@@ -7,6 +7,9 @@
 import { useMemo, useState, useSyncExternalStore, type FC } from 'react';
 import { CheckCircle2, CircleDashed, MessageSquare, PenLine, Send, UserPlus } from 'lucide-react';
 import { getVerdantStitchSyncClient } from '../engine/verdantStitchSync';
+import { getVerdantMessagingStore } from '../engine/verdantMessagingStore';
+import { projectThreadParticipantsWithAvailability } from '../engine/verdantParticipantAvailability';
+import { AVAILABILITY_DOT_CLASS } from './ThreadParticipantsSidebar';
 import { releaseGrantKeys } from '../engine/verdantUiProgram';
 import {
   SPACE_AGREEMENT_SCHEMA,
@@ -36,6 +39,8 @@ const STATUS_LABEL: Record<SpaceProposal['status'], string> = {
 const ProposalDiscussion: FC<{ readonly proposalId: string; readonly threadId: string | undefined; readonly revisions: readonly { readonly number: number; readonly digest: string }[] }> = ({ proposalId, threadId, revisions }) => {
   const client = getVerdantStitchSyncClient();
   const snap = useSyncExternalStore((cb) => client.subscribe(cb), () => client.getSnapshot());
+  const messagingStore = getVerdantMessagingStore();
+  const messagingSnap = useSyncExternalStore(messagingStore.subscribe, messagingStore.getSnapshot);
   const [open, setOpen] = useState(false);
   const [text, setText] = useState('');
   // The revision the author is reading, fixed when the draft starts so a newer revision never
@@ -47,16 +52,74 @@ const ProposalDiscussion: FC<{ readonly proposalId: string; readonly threadId: s
   const members = thread ? thread.participants.map((p) => p.prismId) : [];
   const entries = threadId ? discussionOf(snap.eventsByThread[threadId] ?? [], proposalId, members) : [];
   const comments = entries.filter((e) => e.kind === 'comment').length;
-  const name = (id: string) => (id === snap.localPrismId ? 'You' : id);
+  const projection = useMemo(() => {
+    if (!thread) return null;
+    const localIds = new Set(
+      [snap.localPrismId, messagingSnap.localUser.prismId, ...(snap.linkedPrismIds ?? [])].filter(
+        (x): x is string => Boolean(x),
+      ),
+    );
+    const ownHelperPrismIds = new Set<string>();
+    for (const authz of snap.helperAuthorizations) {
+      if (localIds.has(authz.ownerPrismId)) ownHelperPrismIds.add(authz.helperPrismId);
+    }
+    for (const c of messagingSnap.contacts) {
+      if (c.kind === 'agent' && c.id.startsWith('contact-')) ownHelperPrismIds.add(c.prismId);
+    }
+    return projectThreadParticipantsWithAvailability({
+      thread,
+      localPrismId: snap.localPrismId,
+      linkedPrismIds: snap.linkedPrismIds,
+      selfConnected: Boolean(snap.ipnsConnected || snap.connected),
+      contacts: messagingSnap.contacts,
+      peers: snap.peers,
+      peerProfiles: snap.peerProfiles,
+      peerLastSeenAt: snap.peerLastSeenAt,
+      peerAvailability: snap.peerAvailability,
+      eventsByThread: snap.eventsByThread,
+      viewerThreads: snap.threads,
+      heldDrafts: snap.heldDrafts,
+      revokedHelpers: snap.revokedHelpers,
+      helperAuthorizations: snap.helperAuthorizations,
+      ownHelperPrismIds,
+    });
+  }, [thread, snap, messagingSnap.localUser.prismId, messagingSnap.contacts]);
+  const name = (id: string) =>
+    projection?.displayNameByPrismId[id] ?? (id === snap.localPrismId ? 'You' : id);
   const latestRev = revisions[revisions.length - 1];
   const revNumber = (digest?: string) => revisions.find((r) => r.digest === digest)?.number;
   return (
     <div className="mt-3 border-t border-slate-100 pt-2 dark:border-slate-800">
-      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white">
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white">
         <MessageSquare className="h-3.5 w-3.5" /> Discussion ({comments})
       </button>
       {open && (
         <div className="mt-2 space-y-2">
+          {projection && projection.all.length > 0 && (
+            <div
+              data-testid="proposal-discussion-participants"
+              aria-label="Discussion participants and availability"
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-[#141B26]"
+            >
+              <span className="font-medium text-slate-600 dark:text-slate-300">
+                Participants ({projection.totalCount}):
+              </span>
+              {projection.all.map((p) => (
+                <span
+                  key={p.prismId}
+                  title={`${p.availability.label} — ${p.availability.detail}`}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:border-slate-700 dark:bg-[#0F141C] dark:text-slate-200"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 rounded-full ${AVAILABILITY_DOT_CLASS[p.availability.status]}`}
+                  />
+                  <span>{p.displayName}</span>
+                  <span className="text-slate-400 dark:text-slate-500">· {p.availability.label}</span>
+                </span>
+              ))}
+            </div>
+          )}
           <ol className="space-y-1.5" aria-label={`Discussion of ${proposalId}`}>
             {entries.map((e) => (
               <li key={e.id} className={e.kind === 'step' ? 'text-[11px] text-slate-500' : 'text-xs text-slate-800 dark:text-slate-100'}>
