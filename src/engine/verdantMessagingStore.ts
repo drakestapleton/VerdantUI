@@ -45,6 +45,9 @@ import {
   type StitchThreadEvent,
 } from './verdantStitchSync';
 import { isThreadVisibleForLinkedIds } from './verdantRootIdentity';
+import type { ThreadSelectionBinding } from './verdantThreadObserverBinding';
+
+export type { ThreadSelectionBinding };
 
 const GENERIC_AGENT_LABEL = 'Verdant Agent';
 
@@ -152,6 +155,7 @@ export interface MessagingSnapshot {
   readonly threads: readonly MessagingThread[];
   readonly activeThreadId: string;
   readonly activeThread: MessagingThread | null;
+  readonly selectionToken: number;
   readonly activeEvents: readonly MessagingEvent[];
   readonly reactionsByEventId: Readonly<Record<string, readonly ReactionSummary[]>>;
   readonly spacePolicies: Readonly<Record<string, SpaceContextPolicy>>;
@@ -417,6 +421,9 @@ function defaultPersistedState(localUser: MessagingParticipant): PersistedState 
 
 export class VerdantMessagingStore {
   private listeners = new Set<() => void>();
+  private selectionListeners = new Set<(binding: ThreadSelectionBinding | null) => void>();
+  private selectionSeq = 0;
+  private lastSelectionKey = '';
   private state: PersistedState;
   private stitchUnsub: (() => void) | null = null;
   private hashChangeHandler: (() => void) | null = null;
@@ -459,6 +466,7 @@ export class VerdantMessagingStore {
             isLocalUserCurrentMember(t.id, t.participants, localUser, linked),
           );
           if (firstVisible) {
+            this.selectionSeq += 1;
             this.state = {
               ...this.state,
               activeThreadId: firstVisible.id,
@@ -483,6 +491,7 @@ export class VerdantMessagingStore {
       }
     }
     this.snapshot = this.buildSnapshot();
+    this.lastSelectionKey = this.selectionKeyFor(this.getSelectionBinding());
   }
 
   private loadPersisted(fallbackUser: MessagingParticipant): PersistedState {
@@ -871,6 +880,7 @@ export class VerdantMessagingStore {
       threads,
       activeThreadId: activeId,
       activeThread,
+      selectionToken: this.selectionSeq,
       activeEvents,
       reactionsByEventId,
       spacePolicies: mergedSpacePolicies,
@@ -887,13 +897,33 @@ export class VerdantMessagingStore {
     };
   }
 
+  private selectionKeyFor(binding: ThreadSelectionBinding | null): string {
+    if (!binding) return 'null';
+    return `${binding.threadId}\0${binding.selectionToken}\0${binding.mlsEpoch}\0${binding.source ?? ''}`;
+  }
+
   private recompute(): void {
     this.snapshot = this.buildSnapshot();
+    const binding = this.getSelectionBinding();
+    const nextKey = this.selectionKeyFor(binding);
+    const selectionChanged = nextKey !== this.lastSelectionKey;
+    if (selectionChanged) {
+      this.lastSelectionKey = nextKey;
+    }
     for (const l of this.listeners) {
       try {
         l();
       } catch {
         // Ignore listener error
+      }
+    }
+    if (selectionChanged) {
+      for (const l of this.selectionListeners) {
+        try {
+          l(binding);
+        } catch {
+          // Ignore selection listener error
+        }
       }
     }
   }
@@ -905,10 +935,31 @@ export class VerdantMessagingStore {
     };
   };
 
+  onSelectionChange = (
+    listener: (binding: ThreadSelectionBinding | null) => void,
+  ): (() => void) => {
+    this.selectionListeners.add(listener);
+    return () => {
+      this.selectionListeners.delete(listener);
+    };
+  };
+
   getSnapshot = (): MessagingSnapshot => this.snapshot;
+
+  getSelectionBinding = (): ThreadSelectionBinding | null => {
+    const active = this.snapshot.activeThread;
+    if (!active) return null;
+    return {
+      threadId: active.id,
+      mlsEpoch: active.mlsEpoch,
+      selectionToken: this.snapshot.selectionToken,
+      source: active.source,
+    };
+  };
 
   selectThread(threadId: string): void {
     const now = new Date().toISOString();
+    this.selectionSeq += 1;
     this.state = {
       ...this.state,
       activeThreadId: threadId,
@@ -1269,6 +1320,7 @@ export class VerdantMessagingStore {
     }
 
     const id = `thread-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    this.selectionSeq += 1;
     this.state = {
       ...this.state,
       localThreads: [
@@ -1508,6 +1560,9 @@ export class VerdantMessagingStore {
     if (remaining.length === this.state.localThreads.length) return;
     const nextEvents = { ...this.state.localEvents };
     delete nextEvents[threadId];
+    if (this.state.activeThreadId === threadId) {
+      this.selectionSeq += 1;
+    }
     this.state = {
       ...this.state,
       localThreads: remaining,

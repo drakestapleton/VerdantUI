@@ -59,6 +59,12 @@ import {
   type PartCommandOp,
 } from './verdantKernels';
 import type { PrismLodLabel, PrismLodRank } from './verdantStudioApi';
+import {
+  projectBoundObserverReply,
+  runBoundObserverQuery,
+  type BoundObserverOutcome,
+  type ThreadSelectionBinding,
+} from './verdantThreadObserverBinding';
 import { LlamaVTensorWorkerClient, type EngineState } from './workerClient';
 
 export type PartTaskStatus =
@@ -141,6 +147,7 @@ export interface VerdantRootPrismOptions {
   readonly galleryStore?: ContentGalleryStore;
   readonly contentStreams?: ContentStreamCatalogStore;
   readonly expertRegistry?: UnifiedExpertRegistry;
+  readonly getSelectionBinding?: () => ThreadSelectionBinding | null;
 }
 
 export class VerdantRootPrismRuntime {
@@ -158,6 +165,8 @@ export class VerdantRootPrismRuntime {
   private studioBridgePromise: Promise<StudioChatBridge> | null = null;
   private holoHostPromise: Promise<import('../host/verdantHoloHost').VerdantHoloHost> | null = null;
   private holoHostInstance: import('../host/verdantHoloHost').VerdantHoloHost | null = null;
+  private getSelectionBindingCallback: (() => ThreadSelectionBinding | null) | null = null;
+  private selectionUnsubscribe: (() => void) | null = null;
   private onOpenHomeCallback: (() => void) | null = null;
   private onOpenSettingsCallback: (() => void) | null = null;
   private onOpenPrismCallback: ((prismId: string, mode?: 'app' | 'studio') => void) | null = null;
@@ -217,6 +226,7 @@ export class VerdantRootPrismRuntime {
     this.galleryStore = opts?.galleryStore ?? new ContentGalleryStore();
     this.contentStreams = opts?.contentStreams ?? new ContentStreamCatalogStore();
     this.expertRegistry = opts?.expertRegistry ?? new UnifiedExpertRegistry();
+    this.getSelectionBindingCallback = opts?.getSelectionBinding ?? null;
     this.systemPartPrisms = buildSystemPartPrisms();
     this.prismPool = new PrismHostPool(
       this.observerBus,
@@ -245,9 +255,87 @@ export class VerdantRootPrismRuntime {
         this.holoHostInstance = host;
         await host.loadFromUrl(url);
         return host;
-      })();
+      })().catch((err) => {
+        // Clear poisoned promise so transient boot/fetch errors recover cleanly on retry.
+        this.holoHostPromise = null;
+        throw err;
+      });
     }
     return this.holoHostPromise;
+  }
+
+  /**
+   * Attaches a decoupled Messaging thread-selection source so `workerClient.setActiveThreadId`
+   * and `dispatchForSelectedThread` stay synchronized with zero circular imports.
+   */
+  bindThreadSelectionSource(source: {
+    readonly getSelectionBinding: () => ThreadSelectionBinding | null;
+    readonly onSelectionChange?: (
+      listener: (binding: ThreadSelectionBinding | null) => void,
+    ) => () => void;
+  }): () => void {
+    this.selectionUnsubscribe?.();
+    this.selectionUnsubscribe = null;
+    this.getSelectionBindingCallback = source.getSelectionBinding;
+
+    const syncWorkerThread = (binding: ThreadSelectionBinding | null): void => {
+      if (binding && typeof this.workerClient.setActiveThreadId === 'function') {
+        this.workerClient.setActiveThreadId(binding.threadId);
+      }
+    };
+
+    syncWorkerThread(source.getSelectionBinding());
+    const unsub = source.onSelectionChange ? source.onSelectionChange(syncWorkerThread) : null;
+    this.selectionUnsubscribe = unsub;
+
+    return () => {
+      if (this.selectionUnsubscribe === unsub) {
+        unsub?.();
+        this.selectionUnsubscribe = null;
+      }
+      if (this.getSelectionBindingCallback === source.getSelectionBinding) {
+        this.getSelectionBindingCallback = null;
+      }
+    };
+  }
+
+  getSelectedThreadBinding(): ThreadSelectionBinding | null {
+    return this.getSelectionBindingCallback ? this.getSelectionBindingCallback() : null;
+  }
+
+  /**
+   * Executes a verified holo dispatch bound to the live selected Messaging thread across
+   * `boot -> call -> reply`, withholding stale completions when selection or MLS epoch drifts.
+   */
+  async dispatchForSelectedThread(
+    command: string,
+    expectedBinding?: ThreadSelectionBinding,
+    options?: {
+      readonly onCommit?: (
+        value: import('../host/verdantHoloHost').HoloRawResult,
+        binding: ThreadSelectionBinding,
+      ) => void | Promise<void>;
+    },
+  ): Promise<BoundObserverOutcome<import('../host/verdantHoloHost').HoloRawResult>> {
+    const getCurrent = (): ThreadSelectionBinding | null => this.getSelectedThreadBinding();
+    const binding = expectedBinding ?? getCurrent();
+    if (!binding) {
+      return {
+        status: 'stale-withheld',
+        phase: 'boot',
+        reason: 'ERR_STALE_THREAD_SELECTION',
+        expected: { threadId: '', mlsEpoch: 0, selectionToken: 0 },
+        current: null,
+      };
+    }
+    const outcome = await runBoundObserverQuery({
+      binding,
+      getCurrentBinding: getCurrent,
+      boot: () => this.ensureHoloHostVerified(),
+      call: (host) => host.dispatchRaw(command),
+      ...(options?.onCommit ? { onCommit: options.onCommit } : {}),
+    });
+    return projectBoundObserverReply(outcome, getCurrent());
   }
 
   getHoloHostSnapshot() {
@@ -1637,6 +1725,9 @@ export class VerdantRootPrismRuntime {
   }
 
   dispose(options?: { readonly preserveWorker?: boolean }): void {
+    this.selectionUnsubscribe?.();
+    this.selectionUnsubscribe = null;
+    this.getSelectionBindingCallback = null;
     for (const ctrl of this.partAbortControllers.values()) ctrl.abort();
     this.partAbortControllers.clear();
     this.pendingReconciliations.length = 0;
@@ -1680,6 +1771,9 @@ export function getVerdantRootPrismRuntime(): VerdantRootPrismRuntime {
           const host = await root.ensureHoloHostVerified();
           return host.dispatchRaw(command);
         },
+        selectedThreadBinding: () => root.getSelectedThreadBinding(),
+        dispatchForSelectedThread: (command: string, expectedBinding?: ThreadSelectionBinding) =>
+          root.dispatchForSelectedThread(command, expectedBinding),
         routeCertificate: () =>
           root.workerClient.cognitiveObserver.getThreadSnapshot(
             root.workerClient.getActiveThreadId(),

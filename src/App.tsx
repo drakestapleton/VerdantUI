@@ -847,6 +847,9 @@ export default function App() {
     messagingSnap.totalUnread + messagingSnap.totalPendingApprovals;
   const liveSurfaceTitle = liveSnap.state?.composition?.surface?.title || 'VerdantUI';
 
+  // Keep worker activeThreadId and Observer stage-binding synced with selected Messaging thread
+  useEffect(() => rootPrism.bindThreadSelectionSource(messagingStore), [rootPrism, messagingStore]);
+
   // Boot the always-on VE-82..86 browser hosting peer (`window.verdantKernel` + OPFS custody)
   useEffect(() => {
     getVerdantHostingPeer();

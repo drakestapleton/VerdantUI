@@ -254,12 +254,22 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
   const [expandedHelperPrismId, setExpandedHelperPrismId] = useState<string | null>(null);
 
   const activeThread: MessagingThread | null = snap.activeThread;
-  // Controls close only after the roster update is committed (Codex evt-0777a4cc1307).
+  // Controls close only after the roster update is committed (Codex evt-0777a4cc1307),
+  // and stale completions after a thread switch or A -> B -> A re-selection are withheld.
   const admitToActive = async (contact: MessagingContact, close: () => void) => {
     if (!activeThread || admitting) return;
+    const captured = { threadId: activeThread.id, selectionToken: snap.selectionToken };
+    const isStillSelected = () => {
+      const current = store.getSnapshot();
+      return (
+        current.activeThreadId === captured.threadId &&
+        current.selectionToken === captured.selectionToken
+      );
+    };
     setAdmitting(contact.prismId);
     try {
-      const res = await store.addParticipantToThread(activeThread.id, contact);
+      const res = await store.addParticipantToThread(captured.threadId, contact);
+      if (!isStillSelected()) return;
       if (res.ok) {
         setErrorBanner(null);
         close();
@@ -267,7 +277,9 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
         setErrorBanner(res.error ?? `${contact.name} could not be added.`);
       }
     } finally {
-      setAdmitting(null);
+      if (isStillSelected()) {
+        setAdmitting(null);
+      }
     }
   };
   const activeEvents = snap.activeEvents;
@@ -335,7 +347,10 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
     setReplyingTo(null);
     setThreadSearchOpen(false);
     setThreadSearchQuery('');
-  }, [activeThread?.id]);
+    setErrorBanner(null);
+    setSending(false);
+    setAdmitting(null);
+  }, [activeThread?.id, snap.selectionToken]);
 
   useEffect(() => {
     const ta = composerRef.current;
@@ -426,6 +441,14 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
   const handleSend = async (e?: FormEvent) => {
     e?.preventDefault();
     if (!activeThread || (!draft.trim() && pendingAttachments.length === 0) || sending) return;
+    const captured = { threadId: activeThread.id, selectionToken: snap.selectionToken };
+    const isStillSelected = () => {
+      const current = store.getSnapshot();
+      return (
+        current.activeThreadId === captured.threadId &&
+        current.selectionToken === captured.selectionToken
+      );
+    };
     setSending(true);
     setErrorBanner(null);
     const body =
@@ -441,11 +464,12 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
     setPendingAttachments([]);
 
     const res = await store.sendMessage(
-      activeThread.id,
+      captured.threadId,
       body,
       kind,
       Object.keys(extraData).length > 0 ? extraData : undefined,
     );
+    if (!isStillSelected()) return;
     setSending(false);
     if (!res.ok) {
       setErrorBanner(res.error ?? 'Could not send message.');
@@ -466,6 +490,7 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
     proposalDigest: string,
     decision: 'grant' | 'reject',
   ) => {
+    const captured = { threadId, selectionToken: snap.selectionToken };
     setErrorBanner(null);
     const res = await store.sendMessage(
       threadId,
@@ -473,6 +498,13 @@ export const MessagingWorkspace: FC<MessagingWorkspaceProps> = ({
       'approval',
       { proposalDigest, decision },
     );
+    const current = store.getSnapshot();
+    if (
+      current.activeThreadId !== captured.threadId ||
+      current.selectionToken !== captured.selectionToken
+    ) {
+      return;
+    }
     if (!res.ok) {
       setErrorBanner(res.error ?? 'Could not record decision.');
     }
