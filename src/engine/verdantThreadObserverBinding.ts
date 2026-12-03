@@ -17,13 +17,16 @@ export interface ThreadSelectionBinding {
   readonly mlsEpoch: number;
   readonly selectionToken: number;
   readonly source?: 'local' | 'stitch';
+  /** Optional evidence/promotion version bound across boot -> call -> reply (`evt-bb9a65086bcd`). */
+  readonly effectiveEvidenceVersion?: string;
 }
 
 export type StaleBindingPhase = 'boot' | 'call' | 'reply';
 
 export type StaleBindingReason =
   | 'ERR_STALE_THREAD_SELECTION'
-  | 'ERR_STALE_THREAD_EPOCH';
+  | 'ERR_STALE_THREAD_EPOCH'
+  | 'ERR_STALE_EVIDENCE_VERSION';
 
 export type BoundObserverOutcome<T> =
   | {
@@ -49,7 +52,8 @@ export interface BoundObserverQueryParams<B, T> {
 
 /**
  * Returns true strictly when `cur` matches `req` on thread identity, monotonic selection
- * instance (`selectionToken`), and MLS group epoch (`mlsEpoch`).
+ * instance (`selectionToken`), MLS group epoch (`mlsEpoch`), and (when bound)
+ * `effectiveEvidenceVersion`.
  */
 export function isSelectionStillCurrent(
   req: ThreadSelectionBinding,
@@ -59,14 +63,18 @@ export function isSelectionStillCurrent(
     cur !== null &&
     cur.threadId === req.threadId &&
     cur.selectionToken === req.selectionToken &&
-    cur.mlsEpoch === req.mlsEpoch
+    cur.mlsEpoch === req.mlsEpoch &&
+    (req.effectiveEvidenceVersion === undefined ||
+      cur.effectiveEvidenceVersion === req.effectiveEvidenceVersion)
   );
 }
 
 /**
- * Classifies why a binding became stale: an MLS epoch bump on the exact same selection
- * yields `ERR_STALE_THREAD_EPOCH`; any thread switch or `A -> B -> A` re-selection yields
- * `ERR_STALE_THREAD_SELECTION`.
+ * Classifies why a binding became stale:
+ * - An MLS epoch bump on the exact same selection yields `ERR_STALE_THREAD_EPOCH`.
+ * - A changed `effectiveEvidenceVersion` (e.g. a signed promotion landing during the last
+ *   host read) on the same thread/selection/epoch yields `ERR_STALE_EVIDENCE_VERSION`.
+ * - Any thread switch or `A -> B -> A` re-selection yields `ERR_STALE_THREAD_SELECTION`.
  */
 export function classifyStaleBindingReason(
   expected: ThreadSelectionBinding,
@@ -75,10 +83,17 @@ export function classifyStaleBindingReason(
   if (
     current !== null &&
     current.threadId === expected.threadId &&
-    current.selectionToken === expected.selectionToken &&
-    current.mlsEpoch !== expected.mlsEpoch
+    current.selectionToken === expected.selectionToken
   ) {
-    return 'ERR_STALE_THREAD_EPOCH';
+    if (current.mlsEpoch !== expected.mlsEpoch) {
+      return 'ERR_STALE_THREAD_EPOCH';
+    }
+    if (
+      expected.effectiveEvidenceVersion !== undefined &&
+      current.effectiveEvidenceVersion !== expected.effectiveEvidenceVersion
+    ) {
+      return 'ERR_STALE_EVIDENCE_VERSION';
+    }
   }
   return 'ERR_STALE_THREAD_SELECTION';
 }

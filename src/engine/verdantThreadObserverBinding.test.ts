@@ -247,6 +247,78 @@ describe('Thread-to-Observer Stage-Binding Coordinator (boot -> call -> reply)',
     );
   });
 
+  it('withholds unchanged thread/selection/epoch when effectiveEvidenceVersion bumps mid-read or at reply (ERR_STALE_EVIDENCE_VERSION)', async () => {
+    // Same threadId, selectionToken, and mlsEpoch, but a signed promotion lands during the last host read
+    // changing guidance from review-space-revision -> check-steward-review (evt-bb9a65086bcd).
+    const beforePromotion: ThreadSelectionBinding = {
+      threadId: 'thread-a',
+      mlsEpoch: 4,
+      selectionToken: 7,
+      effectiveEvidenceVersion: 'ev-r4-pre-promotion',
+    };
+    const afterPromotion: ThreadSelectionBinding = {
+      threadId: 'thread-a',
+      mlsEpoch: 4,
+      selectionToken: 7,
+      effectiveEvidenceVersion: 'ev-r4-signed-promotion',
+    };
+
+    // 1. Withheld at `call` when signed promotion lands mid-read
+    let current = beforePromotion;
+    let committed = false;
+    const callOutcome = await runBoundObserverQuery({
+      binding: beforePromotion,
+      getCurrentBinding: () => current,
+      boot: async () => ({ guest: 'verified' }),
+      call: async () => {
+        current = afterPromotion;
+        return { guidance: 'review-space-revision', citations: ['ev-r4-pre-promotion'] };
+      },
+      onCommit: () => {
+        committed = true;
+      },
+    });
+    assert.equal(committed, false, 'onCommit must NOT run after effectiveEvidenceVersion drift');
+    assert.equal(callOutcome.status, 'stale-withheld');
+    assert.equal(callOutcome.phase, 'call');
+    assert.equal(callOutcome.reason, 'ERR_STALE_EVIDENCE_VERSION');
+
+    // 2. Withheld at `reply` render/API projection when promotion lands after call completion
+    const okOutcome = await runBoundObserverQuery({
+      binding: beforePromotion,
+      getCurrentBinding: () => beforePromotion,
+      boot: async () => ({ guest: 'verified' }),
+      call: async () => ({ guidance: 'review-space-revision', citations: ['ev-r4-pre-promotion'] }),
+    });
+    assert.equal(okOutcome.status, 'committed');
+
+    const replyOutcome = projectBoundObserverReply(okOutcome, afterPromotion);
+    assert.equal(replyOutcome.status, 'stale-withheld');
+    assert.equal(replyOutcome.phase, 'reply');
+    assert.equal(replyOutcome.reason, 'ERR_STALE_EVIDENCE_VERSION');
+
+    // 3. Planted negative control: matcher ignoring effectiveEvidenceVersion falsely accepts stale guidance
+    const brokenNoEvidenceCheck = (
+      req: ThreadSelectionBinding,
+      cur: ThreadSelectionBinding | null,
+    ) =>
+      cur !== null &&
+      cur.threadId === req.threadId &&
+      cur.selectionToken === req.selectionToken &&
+      cur.mlsEpoch === req.mlsEpoch;
+
+    assert.equal(
+      brokenNoEvidenceCheck(beforePromotion, afterPromotion),
+      true,
+      'negative control: matcher ignoring effectiveEvidenceVersion falsely accepts pre-promotion guidance',
+    );
+    assert.equal(
+      isSelectionStillCurrent(beforePromotion, afterPromotion),
+      false,
+      'real stage-binding check MUST reject stale effectiveEvidenceVersion',
+    );
+  });
+
   it('VerdantMessagingStore.selectThread emits monotonic selectionToken, getSelectionBinding(), and syncs worker activeThreadId', () => {
     const store = new VerdantMessagingStore({ persist: false, attachStitch: false });
     const { client, activeThreadHistory, getActiveThreadId } = createStubWorkerClient();
